@@ -40,6 +40,17 @@ use super::super::solver_body::SolverBody;
 /// Directions in which the two surfaces' curvatures sum to less than this (1/m) are left out.
 const MIN_CURVATURE: Scalar = 1.0e-2;
 
+/// Where a contact has moved to within a step, from [`CurvatureCorrection::moved`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovedContact {
+    /// Add this to the separation the material points give.
+    pub separation: Scalar,
+    /// How far the touching point has moved since the step began, in world space.
+    pub shift: Vector,
+    /// The contact normal there, from the first body to the second.
+    pub normal: Vector,
+}
+
 /// What a contact point needs to correct its gap for the curvature of the two surfaces as the
 /// bodies turn within a step. See [the module](self).
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
@@ -109,17 +120,18 @@ impl CurvatureCorrection {
         Some(Self { axes, a: rotate(a), b: rotate(b), m: eig, reach })
     }
 
-    /// How much nearer the surfaces are than the material points say, after the bodies have moved
-    /// by `body1` and `body2` this step: negative when they have rolled into each other.
+    /// **Where the contact is after the bodies have moved by `body1` and `body2` this step**:
+    /// how much nearer the surfaces are than the material points say (negative when they have
+    /// rolled into each other), how far the touching point has moved, and the normal there.
     /// `anchor1` and `anchor2` are the contact's anchors (relative to the centres of mass).
-    pub fn correction(&self, normal: Vector, anchor1: Vector, anchor2: Vector, body1: &SolverBody, body2: &SolverBody) -> Scalar {
+    pub fn moved(&self, normal: Vector, anchor1: Vector, anchor2: Vector, body1: &SolverBody, body2: &SolverBody) -> MovedContact {
         let moved = |body: &SolverBody, anchor: Vector| {
             let d = body.delta_position + body.delta_rotation * anchor - anchor;
             let tilt = -(body.delta_rotation * normal);
-            (self.flat(d), self.flat(tilt))
+            (self.flat(d), self.flat(tilt), d.dot(normal))
         };
-        let (t1, s1) = moved(body1, anchor1);
-        let (t2, s2) = moved(body2, anchor2);
+        let (t1, s1, h1) = moved(body1, anchor1);
+        let (t2, s2, h2) = moved(body2, anchor2);
         let mul = |t: &[Scalar; 3], v: Vector2| Vector2::new(t[0] * v.x + t[1] * v.y, t[1] * v.x + t[2] * v.y);
         let b = (s2 - s1) - mul(&self.b, t2) - mul(&self.a, t1);
         let c = 0.5 * (t2.dot(mul(&self.b, t2)) + t1.dot(mul(&self.a, t1))) + s1.dot(t1) - s2.dot(t2);
@@ -130,7 +142,18 @@ impl CurvatureCorrection {
         if len > self.reach {
             u *= self.reach / len;
         }
-        c + b.dot(u) + 0.5 * (self.m[0] * u.x * u.x + self.m[1] * u.y * u.y)
+        let gap = c + b.dot(u) + 0.5 * (self.m[0] * u.x * u.x + self.m[1] * u.y * u.y);
+        // Each surface's height and slope there; the touching point is midway between them.
+        let (w1, w2) = (u - t1, u - t2);
+        let z1 = h1 + s1.dot(w1) - 0.5 * w1.dot(mul(&self.a, w1));
+        let z2 = h2 + s2.dot(w2) + 0.5 * w2.dot(mul(&self.b, w2));
+        let slope = 0.5 * ((s1 - mul(&self.a, w1)) + (s2 + mul(&self.b, w2)));
+        let world = |v: Vector2| self.axes[0] * v.x + self.axes[1] * v.y;
+        MovedContact {
+            separation: gap,
+            shift: world(u) + normal * (0.5 * (z1 + z2)),
+            normal: (normal - world(slope)).normalize_or(normal),
+        }
     }
 
     /// `v`'s components along the axes counted.
@@ -147,6 +170,24 @@ mod tests {
         SolverBody { delta_position, delta_rotation: Rotation(delta_rotation), ..Default::default() }
     }
 
+    /// A ball rolled along a floor keeps touching it below its centre.
+    #[test]
+    fn a_rolling_ball_touches_below_its_centre() {
+        let r = 0.1;
+        let floor = SurfaceCurvature { dir: Vector::X, k1: 0.0, k2: 0.0 };
+        let ball = SurfaceCurvature { dir: Vector::X, k1: 1.0 / r, k2: 1.0 / r };
+        let corr = CurvatureCorrection::new(Vector::Y, Some(floor), Some(ball)).unwrap();
+        let anchor2 = -Vector::Y * r;
+        let theta = 0.05;
+        // Rolling toward -X turns it anticlockwise about Z.
+        let along = Vector::NEG_X * r * theta;
+        let moved = corr.moved(Vector::Y, Vector::ZERO, anchor2, &SolverBody::default(), &body(along, Quaternion::from_rotation_z(theta)));
+        assert!((moved.shift - along).length() < 1.0e-3 * r * theta, "{:?} against {along:?}", moved.shift);
+        assert!(moved.normal.dot(Vector::Y) > 1.0 - 1.0e-6, "{:?}", moved.normal);
+        let material = (along + Quaternion::from_rotation_z(theta) * anchor2 - anchor2).y;
+        assert!((material + moved.separation).abs() < 1.0e-2 * r * theta * theta, "{material} + {}", moved.separation);
+    }
+
     /// A ball of radius 0.1 on a floor (the floor is the first body, the normal up), spun in place
     /// about its centre: the touching point does not move, and nor does the gap.
     #[test]
@@ -161,7 +202,7 @@ mod tests {
             let turn = Quaternion::from_rotation_z(theta);
             let moved = turn * anchor2 - anchor2;
             let material = moved.dot(Vector::Y);
-            let fix = corr.correction(Vector::Y, Vector::ZERO, anchor2, &SolverBody::default(), &body(Vector::ZERO, turn));
+            let fix = corr.moved(Vector::Y, Vector::ZERO, anchor2, &SolverBody::default(), &body(Vector::ZERO, turn)).separation;
             let left = material + fix;
             assert!(fix < 0.0 && left >= -1.0e-6, "θ {theta}: the material gap {material}, corrected by {fix}");
             assert!(left < 0.1 * material, "θ {theta}: {left} of the material point's {material} is left");
@@ -183,10 +224,45 @@ mod tests {
         let turn = Quaternion::from_rotation_z(delta);
         let shift = anchor2 - turn * anchor2;
         let material = (shift + turn * anchor2 - anchor2).dot(Vector::Y);
-        let fix = corr.correction(Vector::Y, Vector::ZERO, anchor2, &SolverBody::default(), &body(shift, turn));
+        let moved = corr.moved(Vector::Y, Vector::ZERO, anchor2, &SolverBody::default(), &body(shift, turn));
         let sinks = ri * rb * delta * delta / (2.0 * (ri - rb));
         assert!(material.abs() < 1.0e-7);
-        assert!((fix + sinks).abs() < 0.01 * sinks, "{fix} against {}", -sinks);
+        assert!((moved.separation + sinks).abs() < 0.01 * sinks, "{} against {}", moved.separation, -sinks);
+        // The touching point slides back along the bar as the ring rolls forward, by
+        // `ri·rb·δ/(ri − rb)`, and the normal tips with it, toward the ring's new centre.
+        let slides = ri * rb * delta / (ri - rb);
+        assert!((moved.shift.x + slides).abs() < 0.01 * slides, "{:?} against {}", moved.shift, -slides);
+        let tips = ri * delta / (ri - rb);
+        assert!((moved.normal.x + tips).abs() < 0.01 * tips, "{:?} against {}", moved.normal, -tips);
+    }
+
+    /// A ring of inner radius `ri` slid by `t` along a bar of radius `rb` it hangs on, without
+    /// turning, against the exact circles, with the ring as either body.
+    #[test]
+    fn a_ring_slid_along_a_bar_matches_the_circles() {
+        let (ri, rb, t): (Scalar, Scalar, Scalar) = (0.04, 0.012, 0.002);
+        let l = ri - rb;
+        let d = (l * l + t * t).sqrt();
+        let gap = l - d;
+        // The touching point and the normal (bar to ring), the touching point at the origin first.
+        let (c, b) = (Vector::new(t, -ri, 0.0), Vector::new(0.0, -rb, 0.0));
+        let up = (b - c) / d;
+        let touch = 0.5 * ((c + up * ri) + (b + up * rb));
+        let bar = SurfaceCurvature { dir: Vector::Z, k1: 0.0, k2: 1.0 / rb };
+        let ring = SurfaceCurvature { dir: Vector::X, k1: -1.0 / ri, k2: 150.0 };
+        let slid = body(Vector::X * t, Quaternion::IDENTITY);
+        // The bar first: the normal up, the ring's anchor `ri` above its centre.
+        let corr = CurvatureCorrection::new(Vector::Y, Some(bar), Some(ring)).unwrap();
+        let m = corr.moved(Vector::Y, Vector::Y * rb, Vector::Y * ri, &SolverBody::default(), &slid);
+        assert!((m.separation - gap).abs() < 0.02 * gap.abs(), "bar first: {} against {gap}", m.separation);
+        assert!((m.shift - touch).length() < 0.02 * touch.length(), "bar first: {:?} against {touch:?}", m.shift);
+        assert!((m.normal - up).length() < 0.02 * (up - Vector::Y).length(), "bar first: {:?} against {up:?}", m.normal);
+        // The ring first: the normal down.
+        let corr = CurvatureCorrection::new(-Vector::Y, Some(ring), Some(bar)).unwrap();
+        let m = corr.moved(-Vector::Y, Vector::Y * ri, Vector::Y * rb, &slid, &SolverBody::default());
+        assert!((m.separation - gap).abs() < 0.02 * gap.abs(), "ring first: {} against {gap}", m.separation);
+        assert!((m.shift - touch).length() < 0.02 * touch.length(), "ring first: {:?} against {touch:?}", m.shift);
+        assert!((m.normal + up).length() < 0.02 * (up - Vector::Y).length(), "ring first: {:?} against {:?}", m.normal, -up);
     }
 
     #[test]

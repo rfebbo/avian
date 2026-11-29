@@ -246,12 +246,9 @@ impl ContactConstraint {
         let inv_angular_inertia1 = inertia1.effective_inv_angular_inertia();
         let inv_angular_inertia2 = inertia2.effective_inv_angular_inertia();
 
-        let tangent_directions = self.tangent_directions();
-
         for point in self.points.iter() {
-            // Fixed anchors
-            let r1 = point.anchor1;
-            let r2 = point.anchor2;
+            // Fixed anchors, or where the point has moved to on curved surfaces.
+            let (r1, r2, normal, tangent_directions, _, _) = self.touching(point, body1, body2);
 
             let tangent_impulse = point
                 .tangent_part
@@ -264,7 +261,7 @@ impl ContactConstraint {
                     + tangent_impulse * tangent_directions[0]);
             #[cfg(feature = "3d")]
             let p = warm_start_coefficient
-                * (point.normal_part.impulse * self.normal
+                * (point.normal_part.impulse * normal
                     + tangent_impulse.x * tangent_directions[0]
                     + tangent_impulse.y * tangent_directions[1]);
 
@@ -291,26 +288,16 @@ impl ContactConstraint {
         let inv_mass2 = inertia2.effective_inv_mass();
         let inv_angular_inertia1 = inertia1.effective_inv_angular_inertia();
         let inv_angular_inertia2 = inertia2.effective_inv_angular_inertia();
-
-        let delta_translation = body2.delta_position - body1.delta_position;
+        let inv_mass_sum = inv_mass1 + inv_mass2;
 
         // Normal impulses
-        for point in self.points.iter_mut() {
-            let r1 = body1.delta_rotation * point.anchor1;
-            let r2 = body2.delta_rotation * point.anchor2;
-
-            // Compute current saparation.
-            let delta_separation = delta_translation + (r2 - r1);
-            #[allow(unused_mut)]
-            let mut separation = delta_separation.dot(self.normal) + point.initial_separation;
-            #[cfg(feature = "3d")]
-            if let Some(curvature) = &point.curvature {
-                separation += curvature.correction(self.normal, point.anchor1, point.anchor2, body1, body2);
+        for i in 0..self.points.len() {
+            let (r1, r2, normal, _, separation, moved) = self.touching(&self.points[i], body1, body2);
+            let point = &mut self.points[i];
+            if moved {
+                let k = ContactNormalPart::generate(inv_mass_sum, &inv_angular_inertia1, &inv_angular_inertia2, r1, r2, normal, None, point.normal_part.softness);
+                point.normal_part.effective_mass = k.effective_mass;
             }
-
-            // Fixed anchors
-            let r1 = point.anchor1;
-            let r2 = point.anchor2;
 
             // Relative velocity at contact
             let relative_velocity = body2.velocity_at_point(r2) - body1.velocity_at_point(r1);
@@ -319,13 +306,13 @@ impl ContactConstraint {
             let impulse_magnitude = point.normal_part.solve_impulse(
                 separation,
                 relative_velocity,
-                self.normal,
+                normal,
                 use_bias,
                 max_overlap_solve_speed,
                 delta_secs,
             );
 
-            let impulse = impulse_magnitude * self.normal;
+            let impulse = impulse_magnitude * normal;
 
             // Apply the impulse.
             body1.linear_velocity -= impulse * inv_mass1;
@@ -335,24 +322,31 @@ impl ContactConstraint {
             body2.angular_velocity += inv_angular_inertia2 * cross(r2, impulse);
         }
 
-        let tangent_directions = self.tangent_directions();
-
         // Friction
-        for point in self.points.iter_mut() {
+        for i in 0..self.points.len() {
+            let (r1, r2, _, tangents, _, moved) = self.touching(&self.points[i], body1, body2);
+            let point = &mut self.points[i];
             let Some(ref mut friction_part) = point.tangent_part else {
                 continue;
             };
-
-            // Fixed anchors
-            let r1 = point.anchor1;
-            let r2 = point.anchor2;
+            if moved {
+                let k = ContactTangentPart::generate(inv_mass_sum, &inv_angular_inertia1, &inv_angular_inertia2, r1, r2, tangents, None);
+                #[cfg(feature = "3d")]
+                {
+                    friction_part.effective_inverse_mass = k.effective_inverse_mass;
+                }
+                #[cfg(feature = "2d")]
+                {
+                    friction_part.effective_mass = k.effective_mass;
+                }
+            }
 
             // Relative velocity at contact point
             let relative_velocity = body2.velocity_at_point(r2) - body1.velocity_at_point(r1);
 
             // Compute the incremental impulse. The clamping and impulse accumulation is handled by the method.
             let impulse = friction_part.solve_impulse(
-                tangent_directions,
+                tangents,
                 relative_velocity,
                 #[cfg(feature = "2d")]
                 self.tangent_speed,
@@ -422,6 +416,29 @@ impl ContactConstraint {
             body2.linear_velocity += impulse * inv_mass2;
             body2.angular_velocity += inv_angular_inertia2 * cross(r2, impulse);
         }
+    }
+
+    /// **Where `point` touches now**: its anchors on the two bodies, the normal and tangents
+    /// there, its separation, and whether it has moved. A point on two known curved surfaces moves
+    /// with them as the bodies turn and slide (see [`CurvatureCorrection`]); any other stays where
+    /// the step found it, at fixed anchors along the step's normal.
+    #[inline]
+    fn touching(&self, point: &ContactConstraintPoint, body1: &SolverBody, body2: &SolverBody) -> (Vector, Vector, Vector, [Vector; DIM - 1], Scalar, bool) {
+        let tangent_directions = self.tangent_directions();
+        let r1 = body1.delta_rotation * point.anchor1;
+        let r2 = body2.delta_rotation * point.anchor2;
+        let delta_translation = body2.delta_position - body1.delta_position;
+        let separation = (delta_translation + (r2 - r1)).dot(self.normal) + point.initial_separation;
+        #[cfg(feature = "3d")]
+        if let Some(curvature) = &point.curvature {
+            let moved = curvature.moved(self.normal, point.anchor1, point.anchor2, body1, body2);
+            let r1 = point.anchor1 + moved.shift - body1.delta_position;
+            let r2 = point.anchor2 + moved.shift - body2.delta_position;
+            let t = tangent_directions[0];
+            let t1 = (t - moved.normal * t.dot(moved.normal)).normalize_or(t);
+            return (r1, r2, moved.normal, [t1, t1.cross(moved.normal)], separation + moved.separation, true);
+        }
+        (point.anchor1, point.anchor2, self.normal, tangent_directions, separation, false)
     }
 
     /// Returns the tangent directions for the contact constraint.

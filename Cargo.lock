@@ -4628,8 +4628,7 @@ dependencies = [
 [[package]]
 name = "parry3d"
 version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99613136af5c3ae1e26907eb8ef90183636f54d02341c0a1121caa813a242cb5"
+source = "git+https://github.com/rfebbo/parry?rev=ce411fdc7d599b60af2002cb7a1f82ba89e1c625#ce411fdc7d599b60af2002cb7a1f82ba89e1c625"
 dependencies = [
  "approx",
  "arrayvec",
