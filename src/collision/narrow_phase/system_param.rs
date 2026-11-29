@@ -791,15 +791,20 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
 
                 // TODO: Manifold reduction
 
-                // TODO: This condition is pretty arbitrary, mainly to skip dense trimeshes.
-                //       If we let Parry handle contact matching, this wouldn't be needed.
-                if contacts.manifolds.len() <= 4 && self.config.match_contacts {
+                // **Each manifold matched with last step's between the same two parts** (place-99 fork,
+                // 2026-11-29). Upstream matched every manifold against every old one, which is wrong past
+                // one part (feature IDs recur on every part of a compound, every triangle of a mesh), and
+                // so skipped any pair with more than four manifolds — a coil resting on a bar, a rod on a
+                // mesh — whose contacts then started every step from no impulse and never settled.
+                if self.config.match_contacts {
                     // TODO: Cache this?
                     let distance_threshold = 0.1 * self.length_unit.0;
 
                     for manifold in contacts.manifolds.iter_mut() {
                         for previous_manifold in old_manifolds.iter() {
-                            manifold.match_contacts(&previous_manifold.points, distance_threshold);
+                            if manifold.same_parts(previous_manifold) {
+                                manifold.match_contacts(&previous_manifold.points, distance_threshold);
+                            }
                         }
                     }
                 }

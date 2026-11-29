@@ -250,7 +250,7 @@ pub fn contact_manifolds(
                 .with_feature_ids(contact.fid1.into(), contact.fid2.into())
         });
 
-        let manifold = ContactManifold::new(points, normal);
+        let manifold = ContactManifold::new(points, normal).with_subshapes(manifold.subshape1, manifold.subshape2);
 
         Some(manifold)
     }));

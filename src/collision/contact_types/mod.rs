@@ -375,6 +375,14 @@ pub struct ContactManifold {
     /// such as conveyor belts.
     #[cfg(feature = "3d")]
     pub tangent_velocity: Vector,
+    /// Which part of each collider this manifold is between: the sub-shape indices of a compound, a
+    /// mesh's triangle, a height field's cell (0 for a shape that is one part).
+    ///
+    /// A contact's [feature IDs](PackedFeatureId) name a vertex, edge or face *of its part*, so the
+    /// same IDs recur on every part of a compound. Warm starting matches a manifold only with last
+    /// step's manifold between the same two parts, which is what lets it run for a pair with any
+    /// number of manifolds (place-99 fork, 2026-11-29).
+    pub subshapes: [u32; 2],
 }
 
 impl ContactManifold {
@@ -396,7 +404,21 @@ impl ContactManifold {
             tangent_speed: 0.0,
             #[cfg(feature = "3d")]
             tangent_velocity: Vector::ZERO,
+            subshapes: [0, 0],
         }
+    }
+
+    /// The same manifold, between these parts of the two colliders ([`ContactManifold::subshapes`]).
+    #[inline]
+    pub fn with_subshapes(mut self, subshape1: u32, subshape2: u32) -> Self {
+        self.subshapes = [subshape1, subshape2];
+        self
+    }
+
+    /// Whether `other` is between the same two parts as this one, in either order.
+    #[inline]
+    pub fn same_parts(&self, other: &Self) -> bool {
+        self.subshapes == other.subshapes || self.subshapes == [other.subshapes[1], other.subshapes[0]]
     }
 
     /// The sum of the impulses applied at the contact points in the manifold along the contact normal.
