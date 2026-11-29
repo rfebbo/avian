@@ -432,6 +432,9 @@ impl ContactConstraint {
         #[cfg(feature = "3d")]
         if let Some(curvature) = &point.curvature {
             let moved = curvature.moved(self.normal, point.anchor1, point.anchor2, body1, body2);
+            if moved.unmoved {
+                return (point.anchor1, point.anchor2, self.normal, tangent_directions, separation, false);
+            }
             let r1 = point.anchor1 + moved.shift - body1.delta_position;
             let r2 = point.anchor2 + moved.shift - body2.delta_position;
             let t = tangent_directions[0];

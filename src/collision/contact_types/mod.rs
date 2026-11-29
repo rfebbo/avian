@@ -685,6 +685,8 @@ pub struct SurfaceCurvature {
     pub k1: Scalar,
     /// The curvature across `dir`.
     pub k2: Scalar,
+    /// How far along the surface these curvatures hold (to a seam or rim).
+    pub reach: Scalar,
 }
 
 impl ContactPoint {

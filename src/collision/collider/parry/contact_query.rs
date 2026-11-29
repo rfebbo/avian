@@ -283,7 +283,7 @@ fn leaf_curvature(
     } else {
         of(shape);
     }
-    found.map(|c| SurfaceCurvature { dir: rotation * c.dir, k1: c.k1, k2: c.k2 })
+    found.map(|c| SurfaceCurvature { dir: rotation * c.dir, k1: c.k1, k2: c.k2, reach: c.reach })
 }
 
 /// Information about the closest points between two [`Collider`]s.

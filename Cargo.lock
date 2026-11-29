@@ -4628,7 +4628,7 @@ dependencies = [
 [[package]]
 name = "parry3d"
 version = "0.27.0"
-source = "git+https://github.com/rfebbo/parry?rev=ce411fdc7d599b60af2002cb7a1f82ba89e1c625#ce411fdc7d599b60af2002cb7a1f82ba89e1c625"
+source = "git+https://github.com/rfebbo/parry?rev=61054e52b2ed40564908133cc53177782eefd3aa#61054e52b2ed40564908133cc53177782eefd3aa"
 dependencies = [
  "approx",
  "arrayvec",

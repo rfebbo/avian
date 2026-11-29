@@ -49,6 +49,8 @@ pub struct MovedContact {
     pub shift: Vector,
     /// The contact normal there, from the first body to the second.
     pub normal: Vector,
+    /// The bodies moved too far for the quadrics to say: use the step's contact as it was.
+    pub unmoved: bool,
 }
 
 /// What a contact point needs to correct its gap for the curvature of the two surfaces as the
@@ -67,7 +69,8 @@ pub struct CurvatureCorrection {
     pub b: [Scalar; 3],
     /// The eigenvalues of `A + B` along the `axes` (zero for one left out).
     pub m: [Scalar; 2],
-    /// How far from the contact the quadrics are trusted.
+    /// How far from the contact the quadrics are trusted: half the smaller radius, and no further
+    /// than either surface's own reach (a capsule's cap ends at its seam).
     pub reach: Scalar,
 }
 
@@ -116,7 +119,7 @@ impl CurvatureCorrection {
             .into_iter()
             .filter(|k| k.abs() > MIN_CURVATURE)
             .map(|k| 0.5 / k.abs())
-            .fold(Scalar::MAX, Scalar::min);
+            .fold(c1.reach.min(c2.reach), Scalar::min);
         Some(Self { axes, a: rotate(a), b: rotate(b), m: eig, reach })
     }
 
@@ -137,10 +140,10 @@ impl CurvatureCorrection {
         let c = 0.5 * (t2.dot(mul(&self.b, t2)) + t1.dot(mul(&self.a, t1))) + s1.dot(t1) - s2.dot(t2);
         // Where the height is least, `u = −(A+B)⁻¹b`, held within reach.
         let inv = |i: usize| if self.m[i] > 0.0 { 1.0 / self.m[i] } else { 0.0 };
-        let mut u = Vector2::new(-b.x * inv(0), -b.y * inv(1));
-        let len = u.length();
-        if len > self.reach {
-            u *= self.reach / len;
+        let u = Vector2::new(-b.x * inv(0), -b.y * inv(1));
+        if u.length() > self.reach {
+            // Beyond where the quadrics are good: no estimate, so the point stays where the step found it.
+            return MovedContact { separation: 0.0, shift: Vector::ZERO, normal, unmoved: true };
         }
         let gap = c + b.dot(u) + 0.5 * (self.m[0] * u.x * u.x + self.m[1] * u.y * u.y);
         // Each surface's height and slope there; the touching point is midway between them.
@@ -153,6 +156,7 @@ impl CurvatureCorrection {
             separation: gap,
             shift: world(u) + normal * (0.5 * (z1 + z2)),
             normal: (normal - world(slope)).normalize_or(normal),
+            unmoved: false,
         }
     }
 
@@ -174,8 +178,8 @@ mod tests {
     #[test]
     fn a_rolling_ball_touches_below_its_centre() {
         let r = 0.1;
-        let floor = SurfaceCurvature { dir: Vector::X, k1: 0.0, k2: 0.0 };
-        let ball = SurfaceCurvature { dir: Vector::X, k1: 1.0 / r, k2: 1.0 / r };
+        let floor = SurfaceCurvature { dir: Vector::X, k1: 0.0, k2: 0.0, reach: Scalar::MAX };
+        let ball = SurfaceCurvature { dir: Vector::X, k1: 1.0 / r, k2: 1.0 / r, reach: Scalar::MAX };
         let corr = CurvatureCorrection::new(Vector::Y, Some(floor), Some(ball)).unwrap();
         let anchor2 = -Vector::Y * r;
         let theta = 0.05;
@@ -193,8 +197,8 @@ mod tests {
     #[test]
     fn a_ball_spun_in_place_stays_on_the_floor() {
         let r = 0.1;
-        let floor = SurfaceCurvature { dir: Vector::X, k1: 0.0, k2: 0.0 };
-        let ball = SurfaceCurvature { dir: Vector::X, k1: 1.0 / r, k2: 1.0 / r };
+        let floor = SurfaceCurvature { dir: Vector::X, k1: 0.0, k2: 0.0, reach: Scalar::MAX };
+        let ball = SurfaceCurvature { dir: Vector::X, k1: 1.0 / r, k2: 1.0 / r, reach: Scalar::MAX };
         let corr = CurvatureCorrection::new(Vector::Y, Some(floor), Some(ball)).unwrap();
         // The ball's anchor is its bottom, `r` below its centre of mass.
         let anchor2 = -Vector::Y * r;
@@ -215,8 +219,8 @@ mod tests {
     #[test]
     fn a_ring_pivoting_on_a_bar_sinks_into_it() {
         let (ri, rb) = (0.1, 0.02);
-        let bar = SurfaceCurvature { dir: Vector::Z, k1: 0.0, k2: 1.0 / rb };
-        let ring = SurfaceCurvature { dir: Vector::X, k1: -1.0 / ri, k2: 200.0 };
+        let bar = SurfaceCurvature { dir: Vector::Z, k1: 0.0, k2: 1.0 / rb, reach: Scalar::MAX };
+        let ring = SurfaceCurvature { dir: Vector::X, k1: -1.0 / ri, k2: 200.0, reach: Scalar::MAX };
         let corr = CurvatureCorrection::new(Vector::Y, Some(bar), Some(ring)).unwrap();
         // The ring's centre of mass is `ri` below the touching point; it turns about the point.
         let anchor2 = Vector::Y * ri;
@@ -248,8 +252,8 @@ mod tests {
         let (c, b) = (Vector::new(t, -ri, 0.0), Vector::new(0.0, -rb, 0.0));
         let up = (b - c) / d;
         let touch = 0.5 * ((c + up * ri) + (b + up * rb));
-        let bar = SurfaceCurvature { dir: Vector::Z, k1: 0.0, k2: 1.0 / rb };
-        let ring = SurfaceCurvature { dir: Vector::X, k1: -1.0 / ri, k2: 150.0 };
+        let bar = SurfaceCurvature { dir: Vector::Z, k1: 0.0, k2: 1.0 / rb, reach: Scalar::MAX };
+        let ring = SurfaceCurvature { dir: Vector::X, k1: -1.0 / ri, k2: 150.0, reach: Scalar::MAX };
         let slid = body(Vector::X * t, Quaternion::IDENTITY);
         // The bar first: the normal up, the ring's anchor `ri` above its centre.
         let corr = CurvatureCorrection::new(Vector::Y, Some(bar), Some(ring)).unwrap();
@@ -267,7 +271,7 @@ mod tests {
 
     #[test]
     fn flat_on_flat_needs_nothing() {
-        let flat = SurfaceCurvature { dir: Vector::X, k1: 0.0, k2: 0.0 };
+        let flat = SurfaceCurvature { dir: Vector::X, k1: 0.0, k2: 0.0, reach: Scalar::MAX };
         assert!(CurvatureCorrection::new(Vector::Y, Some(flat), Some(flat)).is_none());
         assert!(CurvatureCorrection::new(Vector::Y, None, Some(flat)).is_none());
     }
