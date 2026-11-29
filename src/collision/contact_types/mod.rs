@@ -657,6 +657,34 @@ pub struct ContactPoint {
     /// The contact feature ID on the second shape. This indicates the ID of
     /// the vertex, edge, or face of the contact, if one can be determined.
     pub feature_id2: PackedFeatureId,
+    /// How the first shape's surface curves at the contact, in world space, if it is known.
+    ///
+    /// The solver keeps a contact for a whole step and moves its points with the bodies; on a
+    /// curved surface the true gap then drifts from theirs as the bodies turn, by a term in the
+    /// square of the turn. With both curvatures it corrects for that (see
+    /// [`CurvatureCorrection`](crate::dynamics::solver::contact::CurvatureCorrection)).
+    #[cfg(feature = "3d")]
+    pub curvature1: Option<SurfaceCurvature>,
+    /// How the second shape's surface curves at the contact, in world space, if it is known.
+    #[cfg(feature = "3d")]
+    pub curvature2: Option<SurfaceCurvature>,
+}
+
+/// A surface's curvature at a point: `k1` along the unit `dir` and `k2` across it, each
+/// `1 / radius`, positive where the surface bulges out (a ball), negative where it is hollow (the
+/// inside of a ring), zero where it is straight.
+#[cfg(feature = "3d")]
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serialize", reflect(Serialize, Deserialize))]
+#[reflect(Debug, PartialEq)]
+pub struct SurfaceCurvature {
+    /// The first principal direction, in the tangent plane.
+    pub dir: Vector,
+    /// The curvature along `dir`.
+    pub k1: Scalar,
+    /// The curvature across `dir`.
+    pub k2: Scalar,
 }
 
 impl ContactPoint {
@@ -681,7 +709,20 @@ impl ContactPoint {
             warm_start_tangent_impulse: Vector2::ZERO,
             feature_id1: PackedFeatureId::UNKNOWN,
             feature_id2: PackedFeatureId::UNKNOWN,
+            #[cfg(feature = "3d")]
+            curvature1: None,
+            #[cfg(feature = "3d")]
+            curvature2: None,
         }
+    }
+
+    /// Sets the [curvatures](SurfaceCurvature) of the two surfaces at the contact.
+    #[cfg(feature = "3d")]
+    #[inline]
+    pub fn with_curvatures(mut self, c1: Option<SurfaceCurvature>, c2: Option<SurfaceCurvature>) -> Self {
+        self.curvature1 = c1;
+        self.curvature2 = c2;
+        self
     }
 
     /// Sets the [feature IDs](PackedFeatureId) of the contact points.
@@ -698,6 +739,8 @@ impl ContactPoint {
     pub fn flip(&mut self) {
         core::mem::swap(&mut self.anchor1, &mut self.anchor2);
         core::mem::swap(&mut self.feature_id1, &mut self.feature_id2);
+        #[cfg(feature = "3d")]
+        core::mem::swap(&mut self.curvature1, &mut self.curvature2);
         self.normal_impulse = -self.normal_impulse;
         self.warm_start_normal_impulse = -self.warm_start_normal_impulse;
         self.warm_start_tangent_impulse = -self.warm_start_tangent_impulse;
@@ -718,6 +761,10 @@ impl ContactPoint {
             warm_start_tangent_impulse: -self.warm_start_tangent_impulse,
             feature_id1: self.feature_id2,
             feature_id2: self.feature_id1,
+            #[cfg(feature = "3d")]
+            curvature1: self.curvature2,
+            #[cfg(feature = "3d")]
+            curvature2: self.curvature1,
         }
     }
 }

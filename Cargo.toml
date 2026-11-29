@@ -10,3 +10,7 @@ std_instead_of_core = "warn"
 
 [profile.dev]
 opt-level = 1 # Use slightly better optimization, so examples work
+
+# The contact solver corrects for curvature with parry's `surface_curvature`, which is on the fork.
+[patch.crates-io]
+parry3d = { git = "https://github.com/rfebbo/parry", rev = "ce411fdc7d599b60af2002cb7a1f82ba89e1c625" }

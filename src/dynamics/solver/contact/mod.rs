@@ -1,8 +1,12 @@
 //! Constraints and other types used for solving contacts.
 
+#[cfg(feature = "3d")]
+mod curvature;
 mod normal_part;
 mod tangent_part;
 
+#[cfg(feature = "3d")]
+pub use curvature::CurvatureCorrection;
 pub use normal_part::ContactNormalPart;
 pub use tangent_part::ContactTangentPart;
 
@@ -51,6 +55,11 @@ pub struct ContactConstraintPoint {
     ///
     /// A negative separation indicates penetration.
     pub initial_separation: Scalar,
+
+    /// How to correct the separation for the curvature of the two surfaces as the bodies turn
+    /// within the step, if both are curved and known.
+    #[cfg(feature = "3d")]
+    pub curvature: Option<CurvatureCorrection>,
 }
 
 /// A contact constraint used for resolving inter-penetration between two bodies.
@@ -197,6 +206,8 @@ impl ContactConstraint {
                 anchor2,
                 normal_speed: point.normal_speed,
                 initial_separation: -point.penetration - (anchor2 - anchor1).dot(manifold.normal),
+                #[cfg(feature = "3d")]
+                curvature: CurvatureCorrection::new(manifold.normal, point.curvature1, point.curvature2),
             };
 
             points.push(point);
@@ -290,7 +301,12 @@ impl ContactConstraint {
 
             // Compute current saparation.
             let delta_separation = delta_translation + (r2 - r1);
-            let separation = delta_separation.dot(self.normal) + point.initial_separation;
+            #[allow(unused_mut)]
+            let mut separation = delta_separation.dot(self.normal) + point.initial_separation;
+            #[cfg(feature = "3d")]
+            if let Some(curvature) = &point.curvature {
+                separation += curvature.correction(self.normal, point.anchor1, point.anchor2, body1, body2);
+            }
 
             // Fixed anchors
             let r1 = point.anchor1;
