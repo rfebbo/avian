@@ -147,9 +147,86 @@ impl Plugin for IslandPlugin {
             },
         );
 
+        // A joint is linked to an island while at least one of its bodies is in one.
+        app.add_observer(link_joints_of_body);
+        app.add_observer(unlink_joints_of_body);
+
         app.add_systems(
             PhysicsSchedule,
             split_island.in_set(SolverSystems::Finalize),
+        );
+    }
+}
+
+/// Links the joints of a body that has come into an island (enabled, or made dynamic again) to that island,
+/// merging it with the islands of the bodies it is jointed to.
+fn link_joints_of_body(
+    trigger: On<Add, BodyIslandNode>,
+    mut islands: ResMut<PhysicsIslands>,
+    mut body_islands: Query<&mut BodyIslandNode, Or<(With<Disabled>, Without<Disabled>)>>,
+    contact_graph: Option<ResMut<ContactGraph>>,
+    joint_graph: Option<ResMut<JointGraph>>,
+    mut commands: Commands,
+) {
+    let (Some(mut contact_graph), Some(mut joint_graph)) = (contact_graph, joint_graph) else {
+        return;
+    };
+    let joints: Vec<JointId> = joint_graph
+        .joints_of(trigger.entity)
+        .map(|joint| joint.id)
+        .collect();
+    for joint_id in joints {
+        islands.remove_joint(
+            joint_id,
+            &mut body_islands,
+            &contact_graph,
+            &mut joint_graph,
+        );
+        if let Some(island) = islands.add_joint(
+            joint_id,
+            &mut body_islands,
+            &mut contact_graph,
+            &mut joint_graph,
+        ) && island.is_sleeping
+        {
+            commands.queue(WakeIslands(vec![island.id]));
+        }
+    }
+}
+
+/// Unlinks the joints of a body that is leaving its island (disabled, made static, or despawned), unless the body
+/// at the other end is still in that island.
+///
+/// Left linked, they outlived the island with its last body. Its ID was reused, their neighbors in its list were
+/// removed, and removing one then followed a link to a joint that was no longer there.
+fn unlink_joints_of_body(
+    trigger: On<Remove, BodyIslandNode>,
+    mut islands: ResMut<PhysicsIslands>,
+    mut body_islands: Query<&mut BodyIslandNode, Or<(With<Disabled>, Without<Disabled>)>>,
+    contact_graph: Option<ResMut<ContactGraph>>,
+    joint_graph: Option<ResMut<JointGraph>>,
+) {
+    let (Some(contact_graph), Some(mut joint_graph)) = (contact_graph, joint_graph) else {
+        return;
+    };
+    let joints: Vec<JointId> = joint_graph
+        .joints_of(trigger.entity)
+        .filter(|joint| {
+            let other = if joint.body1 == trigger.entity {
+                joint.body2
+            } else {
+                joint.body1
+            };
+            other == trigger.entity || !body_islands.contains(other)
+        })
+        .map(|joint| joint.id)
+        .collect();
+    for joint_id in joints {
+        islands.remove_joint(
+            joint_id,
+            &mut body_islands,
+            &contact_graph,
+            &mut joint_graph,
         );
     }
 }
@@ -664,6 +741,12 @@ impl PhysicsIslands {
     ) -> Option<&PhysicsIsland> {
         let joint = joint_graph.get_mut_by_id(joint_id).unwrap();
 
+        // Neither body is in an island, as when both are disabled. It is linked when one is (`link_joints_of_body`).
+        if !body_islands.contains(joint.body1) && !body_islands.contains(joint.body2) {
+            joint.island = IslandNode::default();
+            return None;
+        }
+
         // Merge the islands.
         let island_id = self.merge_islands(
             joint.body1,
@@ -744,10 +827,13 @@ impl PhysicsIslands {
     ) -> Option<&PhysicsIsland> {
         let joint = joint_graph.get_mut_by_id(joint_id).unwrap();
 
-        debug_assert!(joint.island.island_id != IslandId::PLACEHOLDER);
-
         // Remove the island from the joint edge.
-        let joint_island = joint.island;
+        let joint_island = core::mem::take(&mut joint.island);
+
+        if joint_island.island_id == IslandId::PLACEHOLDER {
+            // The joint is not linked to an island.
+            return None;
+        }
 
         // Remove the joint from the island.
         if let Some(prev_joint_id) = joint_island.prev {

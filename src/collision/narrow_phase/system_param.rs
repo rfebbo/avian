@@ -710,16 +710,24 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                     collider2.entity,
                     collider_context,
                 );
-                collider1.shape.contact_manifolds_with_context(
-                    collider2.shape,
-                    collider1.position.0,
-                    *collider1.rotation,
-                    collider2.position.0,
-                    *collider2.rotation,
-                    max_contact_distance,
-                    &mut contacts.manifolds,
-                    context,
-                );
+                // A disabled body touches nothing: its contacts generate no constraints, and working them out anyway
+                // cost as much as if it were awake, where a sleeping body costs nothing.
+                let body_disabled = (collider1.of.is_some() && body1_bundle.is_none())
+                    || (collider2.of.is_some() && body2_bundle.is_none());
+                if body_disabled {
+                    contacts.manifolds.clear();
+                } else {
+                    collider1.shape.contact_manifolds_with_context(
+                        collider2.shape,
+                        collider1.position.0,
+                        *collider1.rotation,
+                        collider2.position.0,
+                        *collider2.rotation,
+                        max_contact_distance,
+                        &mut contacts.manifolds,
+                        context,
+                    );
+                }
 
                 // Transform and prune contact data.
                 contacts.manifolds.retain_mut(|manifold| {
