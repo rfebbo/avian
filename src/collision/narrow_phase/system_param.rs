@@ -328,20 +328,6 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                     self.contact_status_changes.push(
                         ContactStatusChange::StartedGeneratingConstraints(contact_id),
                     );
-                } else if contact_pair.is_touching() && !contact_pair.generates_constraints() {
-                    // **It stopped generating constraints while still touching** (place-99): its manifolds leave
-                    // the constraint graph and its island, as when it stops touching. Left in, they were pushed
-                    // again when it started generating again, and it had more handles than manifolds.
-                    contact_pair.manifold_count_change = 0;
-                    if let (Some(body1), Some(body2)) = (contact_pair.body1, contact_pair.body2) {
-                        self.contact_status_changes.push(
-                            ContactStatusChange::StoppedGeneratingConstraints {
-                                contact_id,
-                                body1,
-                                body2,
-                            },
-                        );
-                    }
                 } else if contact_pair.is_touching()
                     && contact_pair.generates_constraints()
                     && contact_pair.manifold_count_change != 0
@@ -724,12 +710,6 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                     || body2_bundle.is_none()
                     || collider1.is_sensor
                     || collider2.is_sensor;
-
-                if is_disabled && contacts.generates_constraints() {
-                    // It stops generating constraints while it may still touch (a body disabled or gone, a
-                    // collider made a sensor): its manifolds leave the constraint graph (place-99).
-                    contact_status_bits.set(contact_id);
-                }
 
                 if !is_disabled && !contacts.generates_constraints() {
                     // This can happen when a sensor is removed, or when a collider is attached to a body.
