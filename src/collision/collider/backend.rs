@@ -126,7 +126,10 @@ impl<C: ScalableCollider> Plugin for ColliderBackendPlugin<C> {
                     .entity(ctx.entity)
                     .get::<GlobalTransform>()
                     .map(|gt| gt.scale())
-                    .unwrap_or_default();
+                    // No transform yet means "no scale known", and the identity scale is ONE.
+                    // `Vec3::default()` is ZERO, which asked every collider inserted before its
+                    // transform propagated to scale itself out of existence for a frame (place-99).
+                    .unwrap_or(Vec3::ONE);
                 #[cfg(feature = "2d")]
                 let scale = scale.xy();
 
