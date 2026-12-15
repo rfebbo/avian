@@ -131,9 +131,9 @@ fn solve_fixed_block(
     bodies: [&mut SolverBody; 2],
     inertias: [&SolverBodyInertia; 2],
     solver_data: &mut FixedJointSolverData,
-    point_compliance: Scalar,
-    angle_compliance: Scalar,
-    dt: Scalar,
+    point_compliance: f32,
+    angle_compliance: f32,
+    dt: f32,
 ) -> bool {
     let [body1, body2] = bodies;
     // **Iterated within the substep**, because one linearized solve is exact only for small
@@ -182,12 +182,12 @@ fn solve_fixed_step(
     bodies: [&mut SolverBody; 2],
     inertias: [&SolverBodyInertia; 2],
     solver_data: &mut FixedJointSolverData,
-    point_compliance: Scalar,
-    angle_compliance: Scalar,
-    dt: Scalar,
+    point_compliance: f32,
+    angle_compliance: f32,
+    dt: f32,
     sum_p: Vector,
     sum_tau: Vector,
-) -> Option<(Vector, Vector, Scalar)> {
+) -> Option<(Vector, Vector, f32)> {
     let [body1, body2] = bodies;
     let [inertia1, inertia2] = inertias;
     let point = &solver_data.point_constraint;
@@ -203,11 +203,11 @@ fn solve_fixed_step(
     let separation =
         (body2.delta_position - body1.delta_position) + (r2 - r1) + point.center_difference;
     let theta = -2.0
-        * (angle.rotation_difference * body1.delta_rotation.0 * body2.delta_rotation.0.inverse())
+        * (angle.rotation_difference * body1.delta_rotation * body2.delta_rotation.inverse())
             .xyz();
 
     let cross = |r: Vector| {
-        Matrix::from_cols(
+        Mat3::from_cols(
             Vector::new(0.0, r.z, -r.y),
             Vector::new(-r.z, 0.0, r.x),
             Vector::new(r.y, -r.x, 0.0),
@@ -217,16 +217,16 @@ fn solve_fixed_step(
     let h2 = dt * dt;
     let (tilde_p, tilde_a) = (point_compliance / h2, angle_compliance / h2);
     let k_pp =
-        Matrix::from_diagonal(inv_mass + Vector::splat(tilde_p)) - s1 * m1 * s1 - s2 * m2 * s2;
+        Mat3::from_diagonal(inv_mass + Vector::splat(tilde_p)) - s1 * m1 * s1 - s2 * m2 * s2;
     let k_pt = -(s1 * m1 + s2 * m2);
     let k_tp = m1 * s1 + m2 * s2;
-    let k_tt = m1 + m2 + Matrix::from_diagonal(Vector::splat(tilde_a));
+    let k_tt = m1 + m2 + Mat3::from_diagonal(Vector::splat(tilde_a));
 
     let rhs_p = separation - sum_p * tilde_p;
     let rhs_t = theta - sum_tau * tilde_a;
     let residual = rhs_p.length() + rhs_t.length();
 
-    let mut a = [[0.0 as Scalar; 7]; 6];
+    let mut a = [[0.0 as f32; 7]; 6];
     for i in 0..3 {
         for j in 0..3 {
             a[i][j] = k_pp.col(j)[i];
@@ -237,7 +237,7 @@ fn solve_fixed_step(
         a[i][6] = rhs_p[i];
         a[i + 3][6] = rhs_t[i];
     }
-    let scale = (0..6).map(|i| a[i][i].abs()).fold(0.0, Scalar::max);
+    let scale = (0..6).map(|i| a[i][i].abs()).fold(0.0, f32::max);
     if !(scale > 0.0) || !scale.is_finite() {
         return None;
     }
@@ -265,9 +265,9 @@ fn solve_fixed_step(
             }
         }
     }
-    let mut x = [0.0 as Scalar; 6];
+    let mut x = [0.0 as f32; 6];
     for row in (0..6).rev() {
-        let tail: Scalar = ((row + 1)..6).map(|k| a[row][k] * x[k]).sum();
+        let tail: f32 = ((row + 1)..6).map(|k| a[row][k] * x[k]).sum();
         x[row] = (a[row][6] - tail) / a[row][row];
     }
     if x.iter().any(|v| !v.is_finite()) {

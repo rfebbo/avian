@@ -139,10 +139,10 @@ impl FixedAngleConstraintShared {
         inv_inertia1: SymmetricTensor,
         inv_inertia2: SymmetricTensor,
         rotation_difference: Vector,
-        compliance: Scalar,
-        dt: Scalar,
+        compliance: f32,
+        dt: f32,
     ) -> AngularVector {
-        if rotation_difference.length_squared() <= Scalar::EPSILON * Scalar::EPSILON {
+        if rotation_difference.length_squared() <= f32::EPSILON * f32::EPSILON {
             return AngularVector::ZERO;
         }
 
