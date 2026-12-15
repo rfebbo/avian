@@ -152,10 +152,82 @@ impl Plugin for IslandPlugin {
             },
         );
 
+        // A joint is linked to an island while at least one of its bodies is in one (place-99).
+        app.add_observer(link_joints_of_body);
+        app.add_observer(unlink_joints_of_body);
+
         app.add_systems(
             PhysicsSchedule,
             split_island.in_set(SolverSystems::Finalize),
         );
+    }
+}
+
+/// Links the joints of a body that has come into an island (enabled, or made dynamic again) to that island,
+/// merging it with the islands of the bodies it is jointed to (place-99).
+fn link_joints_of_body(
+    trigger: On<Add<BodyIslandNode>>,
+    mut islands: ResMut<PhysicsIslands>,
+    mut body_islands: Query<&mut BodyIslandNode, Or<(With<Disabled>, Without<Disabled>)>>,
+    joint_graph: Option<Res<JointGraph>>,
+    mut commands: Commands,
+) {
+    let Some(joint_graph) = joint_graph else {
+        return;
+    };
+    let joints: Vec<JointId> = joint_graph
+        .joints_of(trigger.entity)
+        .map(|joint| joint.id)
+        .collect();
+    let mut wake = Vec::new();
+    for joint_id in joints {
+        if islands.joint_node(joint_id).is_some() {
+            islands.remove_joint(joint_id, &mut body_islands);
+        }
+        if let Some(island) = islands.add_joint(joint_id, &mut body_islands, &joint_graph)
+            && island.is_sleeping
+        {
+            wake.push(island.id);
+        }
+    }
+    if !wake.is_empty() {
+        commands.queue(WakeIslands(wake));
+    }
+}
+
+/// Unlinks the joints of a body that is leaving its island (disabled, made static, or despawned), unless the body
+/// at the other end is still in an island (place-99).
+///
+/// Left linked, a joint kept naming the island its body left: when the body came back it was given a new island,
+/// and the joint still pointed at the old one.
+fn unlink_joints_of_body(
+    trigger: On<Remove<BodyIslandNode>>,
+    mut islands: ResMut<PhysicsIslands>,
+    mut body_islands: Query<&mut BodyIslandNode, Or<(With<Disabled>, Without<Disabled>)>>,
+    joint_graph: Option<Res<JointGraph>>,
+) {
+    let Some(joint_graph) = joint_graph else {
+        return;
+    };
+    let joints: Vec<JointId> = joint_graph
+        .joints_of(trigger.entity)
+        .filter(|joint| {
+            let other = if joint.body1 == trigger.entity {
+                joint.body2
+            } else {
+                joint.body1
+            };
+            other == trigger.entity || !body_islands.contains(other)
+        })
+        .map(|joint| joint.id)
+        .collect();
+    for joint_id in joints {
+        if islands.joint_node(joint_id).is_some()
+            && let Some(island) = islands.remove_joint(joint_id, &mut body_islands)
+        {
+            let id = island.id;
+            islands.remove_island_if_empty(id);
+        }
     }
 }
 
@@ -734,6 +806,12 @@ impl PhysicsIslands {
         let joint = joint_graph.get_by_id(joint_id).unwrap();
 
         debug_assert!(self.joint_node(joint_id).is_none());
+
+        // Neither body is in an island, as when both are disabled (place-99): `merge_islands` panicked. It is linked
+        // when one is (`link_joints_of_body`).
+        if !body_islands.contains(joint.body1) && !body_islands.contains(joint.body2) {
+            return None;
+        }
 
         // Merge the islands.
         let island_id = self.merge_islands(joint.body1, joint.body2, body_islands);

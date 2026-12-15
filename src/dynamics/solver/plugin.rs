@@ -269,6 +269,10 @@ pub fn apply_joint_graph_changes(
                 if joint_graph.get_by_id(joint_id).is_none() {
                     continue;
                 }
+                // Or linked already, when a body of it came into an island (place-99: `link_joints_of_body`).
+                if islands.joint_node(joint_id).is_some() {
+                    continue;
+                }
 
                 // Link the joint to an island.
                 if let Some(island) = islands.add_joint(joint_id, &mut body_islands, &joint_graph)
