@@ -623,10 +623,14 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                     // contacts: recycled, a coil rocking on a bar gained energy every swing. A wheel on flat ground
                     // is still recycled: fresh every step, its contacts were noisy enough that the ground under a
                     // car read twenty times a player's weight when one stood on it.
+                    // (A flat face reports a curvature of zero: not curved.)
+                    let curved = |c: &Option<crate::collision::contact_types::SurfaceCurvature>| {
+                        c.is_some_and(|c| c.k1 != 0.0 || c.k2 != 0.0)
+                    };
                     if contacts.manifolds.iter().any(|m| {
                         m.points
                             .iter()
-                            .any(|p| p.curvature1.is_some() && p.curvature2.is_some())
+                            .any(|p| curved(&p.curvature1) && curved(&p.curvature2))
                     }) {
                         break 'recycle;
                     }
