@@ -233,6 +233,8 @@ pub fn contact_manifolds(
         }
 
         let subpos1 = manifold.subshape_pos1().copied().unwrap_or_default();
+        #[cfg(feature = "3d")]
+        let subpos2 = manifold.subshape_pos2().copied().unwrap_or_default();
         let local_normal: RVector = (subpos1.rotation * manifold.local_n1).normalize();
         let normal = rotation1 * local_normal.f32();
 
@@ -248,14 +250,61 @@ pub fn contact_manifolds(
             let anchor1 = point1 + normal * contact.dist.f32() * 0.5;
             let anchor2 = anchor1 + (position1.0 - position2.0).f32();
             let world_point = position1.0 + anchor1.real();
-            ContactPoint::new(anchor1, anchor2, world_point, -contact.dist.f32())
-                .with_feature_ids(contact.fid1.into(), contact.fid2.into())
+            let point = ContactPoint::new(anchor1, anchor2, world_point, -contact.dist.f32())
+                .with_feature_ids(contact.fid1.into(), contact.fid2.into());
+            // How both surfaces curve there (place-99), for the solver's curvature correction.
+            #[cfg(feature = "3d")]
+            let point = point.with_curvatures(
+                leaf_curvature(
+                    collider1.shape_scaled().0.as_ref(),
+                    manifold.subshape1,
+                    rotation1 * subpos1.rotation.f32(),
+                    contact.local_p1,
+                    manifold.local_n1,
+                ),
+                leaf_curvature(
+                    collider2.shape_scaled().0.as_ref(),
+                    manifold.subshape2,
+                    rotation2 * subpos2.rotation.f32(),
+                    contact.local_p2,
+                    manifold.local_n2,
+                ),
+            );
+            point
         });
 
         let manifold = ContactManifold::new(points, normal);
 
         Some(manifold)
     }));
+}
+
+/// The curvature of the part `subshape` of `shape` (the shape itself if it is not composite) at
+/// `point` with outward `normal`, both in the part's frame, turned into world space by `rotation`
+/// (place-99).
+#[cfg(feature = "3d")]
+fn leaf_curvature(
+    shape: &dyn parry::shape::Shape,
+    subshape: u32,
+    rotation: Quat,
+    point: parry::math::Vector,
+    normal: parry::math::Vector,
+) -> Option<crate::collision::contact_types::SurfaceCurvature> {
+    let mut found = None;
+    let mut of = |part: &dyn parry::shape::Shape| {
+        found = parry::query::surface_curvature(part, point, normal);
+    };
+    if let Some(composite) = shape.as_composite_shape() {
+        composite.map_part_at(subshape, &mut |_, part, _| of(part));
+    } else {
+        of(shape);
+    }
+    found.map(|c| crate::collision::contact_types::SurfaceCurvature {
+        dir: rotation * c.dir.f32(),
+        k1: c.k1 as f32,
+        k2: c.k2 as f32,
+        reach: c.reach as f32,
+    })
 }
 
 /// Information about the closest points between two [`Collider`]s.

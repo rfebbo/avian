@@ -106,6 +106,8 @@ pub mod prelude {
         Collisions, ContactEdge, ContactGraph, ContactManifold, ContactPair, ContactPairFlags,
         ContactPoint,
     };
+    #[cfg(feature = "3d")]
+    pub use super::contact_types::SurfaceCurvature;
     pub use super::hooks::{ActiveCollisionHooks, CollisionHooks};
     #[expect(deprecated)]
     pub use super::narrow_phase::{
