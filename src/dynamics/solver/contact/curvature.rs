@@ -170,9 +170,10 @@ impl CurvatureCorrection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::math::Quat;
 
     fn body(delta_position: Vector, delta_rotation: Quat) -> SolverBody {
-        SolverBody { delta_position, delta_rotation: Rotation(delta_rotation), ..Default::default() }
+        SolverBody { delta_position, delta_rotation, ..Default::default() }
     }
 
     /// A ball rolled along a floor keeps touching it below its centre.
