@@ -530,7 +530,10 @@ impl Command for WakeIslands {
                                     {
                                         return;
                                     }
-                                    for _ in contact_pair.manifolds.iter() {
+                                    // Only the handles it does not hold already (place-99).
+                                    for _ in constraint_graph.manifold_count(contact_pair.contact_id)
+                                        ..contact_pair.manifolds.len()
+                                    {
                                         constraint_graph.push_manifold(contact_pair);
                                     }
                                 });

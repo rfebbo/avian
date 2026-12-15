@@ -295,8 +295,10 @@ fn apply_contact_status_change(
                 return;
             };
 
-            // Add a contact constraint for each manifold.
-            for _ in 0..contact_pair.manifolds.len() {
+            // Add a contact constraint for each manifold it does not have one for yet (place-99: one per
+            // manifold on top of handles it still held gave it more handles than manifolds, and the solver
+            // indexed past them).
+            for _ in constraint_graph.manifold_count(contact)..contact_pair.manifolds.len() {
                 constraint_graph.push_manifold(contact_pair);
             }
 
@@ -343,19 +345,18 @@ fn apply_contact_status_change(
             body2,
             delta,
         } => {
-            if delta > 0 {
-                // The manifold count increased. Add the new manifolds to the constraint graph.
-                let Some((_, contact_pair)) = contact_graph.get_by_id(contact) else {
-                    return;
-                };
-                for _ in 0..delta {
-                    constraint_graph.push_manifold(contact_pair);
-                }
-            } else {
-                // The manifold count decreased. Remove the excess manifolds.
-                for _ in 0..delta.unsigned_abs() {
-                    constraint_graph.pop_manifold(contact, body1, body2);
-                }
+            // Bring the handles to the manifolds it has now: counted, not taken from the change, so a pair
+            // whose handles were ever out of step comes back into step (place-99).
+            let _ = delta;
+            let Some((_, contact_pair)) = contact_graph.get_by_id(contact) else {
+                return;
+            };
+            let (have, want) = (constraint_graph.manifold_count(contact), contact_pair.manifolds.len());
+            for _ in have..want {
+                constraint_graph.push_manifold(contact_pair);
+            }
+            for _ in want..have {
+                constraint_graph.pop_manifold(contact, body1, body2);
             }
         }
     }
@@ -695,7 +696,11 @@ fn prepare_contact_constraints(
                 })
                 .1;
             let manifold_index = handle.manifold_index;
-            let manifold = &contact_pair.manifolds[manifold_index];
+            // A handle not yet back in step with the pair's manifolds is skipped for a step rather than
+            // taking down the whole simulation (place-99: a server panicked, "the len is 1 but the index is 2").
+            let Some(manifold) = contact_pair.manifolds.get(manifold_index) else {
+                continue;
+            };
 
             if !contact_pair.generates_constraints() {
                 continue;
