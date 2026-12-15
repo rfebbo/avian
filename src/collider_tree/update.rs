@@ -771,7 +771,9 @@ fn update_solver_body_aabbs<C: AnyCollider>(
                 let context = ColliderContext::new(collider_entity, &*collider_context);
                 let growth = contact_tolerance + collision_margin;
 
-                *aabb = if let Some(max_distance) = speculative_ccd.map(|s| s.max_distance) {
+                // (place-99) A body without `SpeculativeCcd` is as one with `SpeculativeCcd::MAX`, as in 0.7: see the
+                // narrow phase's margin.
+                *aabb = if let Some(max_distance) = Some(speculative_ccd.map_or(f32::MAX, |s| s.max_distance)) {
                     // Opt-in velocity-expanded AABB: sweep the collider from its current pose to
                     // where it would be next frame, so the broad phase and swept CCD can predict
                     // contacts ahead. Note that this is only really needed by CCD for cases like

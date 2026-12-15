@@ -784,8 +784,13 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                 let relative_linear_velocity = lin_vel2 - lin_vel1;
 
                 // Compute the effective speculative margin from the opt-in `SpeculativeCcd` component.
-                let max_distance1 = speculative_ccd1.map_or(0.0, |s| s.max_distance);
-                let max_distance2 = speculative_ccd2.map_or(0.0, |s| s.max_distance);
+                //
+                // (place-99) Not opt-in here: a body without the component gets an unbounded margin, as every body had
+                // in 0.7 (`default_speculative_margin` = MAX). Without it a block pressed by the hand's ten kilonewtons
+                // went through a 3 mm plate, landings came in overlapping and were pushed out (heard twice as hard),
+                // and resting bodies settled a contact tolerance into what they lay on.
+                let max_distance1 = speculative_ccd1.map_or(f32::MAX, |s| s.max_distance);
+                let max_distance2 = speculative_ccd2.map_or(f32::MAX, |s| s.max_distance);
 
                 if max_distance1 != 0.0 || max_distance2 != 0.0 {
                     // Clamp each body's contribution to its maximum speculative distance.
