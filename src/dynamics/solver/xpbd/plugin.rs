@@ -42,16 +42,17 @@ impl Plugin for XpbdSolverPlugin {
                 .before(SubstepSolverSystems::Damping),
         );
 
-        // Prepare joints before the substepping loop.
+        // Prepare joints before the substepping loop. Each joint type's systems run only while a joint of that type
+        // exists (place-99: a world of no prismatic or distance joints ran their empty systems every substep).
         app.add_systems(
             PhysicsSchedule,
             (
-                prepare_xpbd_joint::<FixedJoint>,
-                prepare_xpbd_joint::<RevoluteJoint>,
+                prepare_xpbd_joint::<FixedJoint>.run_if(any_with_component::<FixedJoint>),
+                prepare_xpbd_joint::<RevoluteJoint>.run_if(any_with_component::<RevoluteJoint>),
                 #[cfg(feature = "3d")]
-                prepare_xpbd_joint::<SphericalJoint>,
-                prepare_xpbd_joint::<PrismaticJoint>,
-                prepare_xpbd_joint::<DistanceJoint>,
+                prepare_xpbd_joint::<SphericalJoint>.run_if(any_with_component::<SphericalJoint>),
+                prepare_xpbd_joint::<PrismaticJoint>.run_if(any_with_component::<PrismaticJoint>),
+                prepare_xpbd_joint::<DistanceJoint>.run_if(any_with_component::<DistanceJoint>),
             )
                 .chain()
                 .in_set(SolverSystems::PrepareJoints),
@@ -64,8 +65,8 @@ impl Plugin for XpbdSolverPlugin {
         app.add_systems(
             SubstepSchedule,
             (
-                warm_start_xpbd_motors::<RevoluteJoint>,
-                warm_start_xpbd_motors::<PrismaticJoint>,
+                warm_start_xpbd_motors::<RevoluteJoint>.run_if(any_with_component::<RevoluteJoint>),
+                warm_start_xpbd_motors::<PrismaticJoint>.run_if(any_with_component::<PrismaticJoint>),
             )
                 .chain()
                 .ambiguous_with_all()
@@ -77,12 +78,12 @@ impl Plugin for XpbdSolverPlugin {
             SubstepSchedule,
             (
                 store_pre_solve_deltas,
-                solve_xpbd_joint::<FixedJoint>,
-                solve_xpbd_joint::<RevoluteJoint>,
+                solve_xpbd_joint::<FixedJoint>.run_if(any_with_component::<FixedJoint>),
+                solve_xpbd_joint::<RevoluteJoint>.run_if(any_with_component::<RevoluteJoint>),
                 #[cfg(feature = "3d")]
-                solve_xpbd_joint::<SphericalJoint>,
-                solve_xpbd_joint::<PrismaticJoint>,
-                solve_xpbd_joint::<DistanceJoint>,
+                solve_xpbd_joint::<SphericalJoint>.run_if(any_with_component::<SphericalJoint>),
+                solve_xpbd_joint::<PrismaticJoint>.run_if(any_with_component::<PrismaticJoint>),
+                solve_xpbd_joint::<DistanceJoint>.run_if(any_with_component::<DistanceJoint>),
             )
                 .chain()
                 .in_set(XpbdSolverSystems::SolveConstraints),
@@ -100,12 +101,12 @@ impl Plugin for XpbdSolverPlugin {
         app.add_systems(
             PhysicsSchedule,
             (
-                writeback_joint_forces::<FixedJoint>,
-                writeback_joint_forces::<RevoluteJoint>,
+                writeback_joint_forces::<FixedJoint>.run_if(any_with_component::<FixedJoint>),
+                writeback_joint_forces::<RevoluteJoint>.run_if(any_with_component::<RevoluteJoint>),
                 #[cfg(feature = "3d")]
-                writeback_joint_forces::<SphericalJoint>,
-                writeback_joint_forces::<PrismaticJoint>,
-                writeback_joint_forces::<DistanceJoint>,
+                writeback_joint_forces::<SphericalJoint>.run_if(any_with_component::<SphericalJoint>),
+                writeback_joint_forces::<PrismaticJoint>.run_if(any_with_component::<PrismaticJoint>),
+                writeback_joint_forces::<DistanceJoint>.run_if(any_with_component::<DistanceJoint>),
             )
                 .chain()
                 .in_set(SolverSystems::Finalize),
