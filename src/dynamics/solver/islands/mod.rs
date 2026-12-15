@@ -566,6 +566,27 @@ impl PhysicsIslands {
         IslandId(self.islands.next_push_index() as u32)
     }
 
+    /// **Every contact island link that leads nowhere** (place-99): a contact whose island node names a neighbour
+    /// with no island node, or one in a different island. Empty when the islands' contact lists are sound. For
+    /// tests: it walks every contact node.
+    pub fn island_links_broken(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (index, node) in self.contact_nodes.iter().enumerate() {
+            let Some(node) = node else { continue };
+            for (which, other) in [("prev", node.prev), ("next", node.next)] {
+                let Some(other) = other else { continue };
+                match self.contact_nodes.get(other.0 as usize).and_then(|n| n.as_ref()) {
+                    None => out.push(format!("ContactId({index})'s {which} {other:?} has no island")),
+                    Some(o) if o.island_id != node.island_id => {
+                        out.push(format!("ContactId({index})'s {which} {other:?} is in another island"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Returns the [`IslandNode`] linking the given contact to its island,
     /// or `None` if the contact is not part of any island.
     #[inline]
