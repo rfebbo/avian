@@ -616,6 +616,21 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                         break 'recycle;
                     };
 
+                    // (place-99) Not a contact between two curved surfaces. Recycling keeps the old anchors and
+                    // estimates the gap from the bodies' motion, which suits a box resting or sliding; where both
+                    // surfaces curve (a coil hung on a bar) the touching point moves round both as they roll, which
+                    // the curvature correction (`ContactPoint::curvature1`, `curvature2`) follows only from fresh
+                    // contacts: recycled, a coil rocking on a bar gained energy every swing. A wheel on flat ground
+                    // is still recycled: fresh every step, its contacts were noisy enough that the ground under a
+                    // car read twenty times a player's weight when one stood on it.
+                    if contacts.manifolds.iter().any(|m| {
+                        m.points
+                            .iter()
+                            .any(|p| p.curvature1.is_some() && p.curvature2.is_some())
+                    }) {
+                        break 'recycle;
+                    }
+
                     #[cfg(feature = "2d")]
                     {
                         let cos1 = body_rot1.cos * cache.rotation1.cos
