@@ -115,6 +115,7 @@ impl ContactConstraint {
         manifold_index: usize,
         warm_start_enabled: bool,
         softness: &ContactSoftnessCoefficients,
+        stiff: bool,
     ) -> Self {
         // Compute the relative dominance of the bodies.
         let relative_dominance = inertia1.dominance() - inertia2.dominance();
@@ -141,7 +142,9 @@ impl ContactConstraint {
             ),
         };
 
-        let softness = if relative_dominance != 0 {
+        let softness = if stiff {
+            softness.stiff
+        } else if relative_dominance != 0 {
             softness.non_dynamic
         } else {
             softness.dynamic
