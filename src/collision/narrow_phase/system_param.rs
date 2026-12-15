@@ -219,14 +219,21 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                         contact_pair.collider2.index_u32(),
                     );
 
+                    // Unlinked from its island **whenever it may be in one**, before its edge goes (place-99):
+                    // only when it still generated constraints and had both bodies, before. A pair that stopped
+                    // (a body lost its `RigidBody`, a collider made a sensor) kept its island node, and a contact
+                    // given its id later met it ("Next contact has no island"). The change is a no-op for a pair
+                    // with no handles and no island node; a missing body stands as a placeholder, as such a pair
+                    // has no handles to clear.
                     if contact_pair.generates_constraints()
-                        && let (Some(body1), Some(body2)) = (contact_pair.body1, contact_pair.body2)
+                        || contact_pair.body1.is_some()
+                        || contact_pair.body2.is_some()
                     {
                         self.contact_status_changes.push(
                             ContactStatusChange::StoppedGeneratingConstraints {
                                 contact_id,
-                                body1,
-                                body2,
+                                body1: contact_pair.body1.unwrap_or(Entity::PLACEHOLDER),
+                                body2: contact_pair.body2.unwrap_or(Entity::PLACEHOLDER),
                             },
                         );
                     }
@@ -304,14 +311,21 @@ impl<C: AnyCollider> NarrowPhase<'_, '_, C> {
                         .flags
                         .set(ContactPairFlags::STOPPED_TOUCHING, false);
 
+                    // Unlinked from its island **whenever it may be in one**, before its edge goes (place-99):
+                    // only when it still generated constraints and had both bodies, before. A pair that stopped
+                    // (a body lost its `RigidBody`, a collider made a sensor) kept its island node, and a contact
+                    // given its id later met it ("Next contact has no island"). The change is a no-op for a pair
+                    // with no handles and no island node; a missing body stands as a placeholder, as such a pair
+                    // has no handles to clear.
                     if contact_pair.generates_constraints()
-                        && let (Some(body1), Some(body2)) = (contact_pair.body1, contact_pair.body2)
+                        || contact_pair.body1.is_some()
+                        || contact_pair.body2.is_some()
                     {
                         self.contact_status_changes.push(
                             ContactStatusChange::StoppedGeneratingConstraints {
                                 contact_id,
-                                body1,
-                                body2,
+                                body1: contact_pair.body1.unwrap_or(Entity::PLACEHOLDER),
+                                body2: contact_pair.body2.unwrap_or(Entity::PLACEHOLDER),
                             },
                         );
                     }

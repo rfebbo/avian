@@ -302,8 +302,11 @@ fn apply_contact_status_change(
                 constraint_graph.push_manifold(contact_pair);
             }
 
-            // Link the contact to an island.
-            if let Some(islands) = islands {
+            // Link the contact to an island, unless it is in one still (place-99: linked twice, the
+            // island's list loops on itself).
+            if let Some(islands) = islands
+                && islands.contact_node(contact).is_none()
+            {
                 let island = islands.add_contact(contact, body_islands, contact_graph);
 
                 if let Some(island) = island

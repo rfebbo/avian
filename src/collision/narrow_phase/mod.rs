@@ -389,8 +389,16 @@ fn remove_collider(
         // Get the contact edge.
         let contact_edge = contact_graph.edge_weight(contact_id.into()).unwrap();
 
-        // If the contact pair was not touching, we don't need to do anything.
+        // If the contact pair was not touching, it has no events or constraints to undo, but it may still have
+        // an island node (place-99): unlink it before its edge goes, or a contact given its id later meets it.
         if !contact_edge.flags.contains(ContactEdgeFlags::TOUCHING) {
+            if contact_edge.body1.is_some() || contact_edge.body2.is_some() {
+                contact_status_changes.push(ContactStatusChange::StoppedGeneratingConstraints {
+                    contact_id,
+                    body1: contact_edge.body1.unwrap_or(Entity::PLACEHOLDER),
+                    body2: contact_edge.body2.unwrap_or(Entity::PLACEHOLDER),
+                });
+            }
             return;
         }
 
@@ -417,11 +425,11 @@ fn remove_collider(
             colliding_entities.remove(&entity);
         }
 
-        if let (Some(body1), Some(body2)) = (contact_edge.body1, contact_edge.body2) {
+        if contact_edge.body1.is_some() || contact_edge.body2.is_some() {
             contact_status_changes.push(ContactStatusChange::StoppedGeneratingConstraints {
                 contact_id,
-                body1,
-                body2,
+                body1: contact_edge.body1.unwrap_or(Entity::PLACEHOLDER),
+                body2: contact_edge.body2.unwrap_or(Entity::PLACEHOLDER),
             });
         }
     });
