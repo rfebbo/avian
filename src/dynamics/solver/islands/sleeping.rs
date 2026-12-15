@@ -629,11 +629,23 @@ fn wake_on_changed(
 }
 
 /// Wakes up all sleeping [`PhysicsIsland`](super::PhysicsIsland)s. Triggered automatically when [`Gravity`] is changed.
-fn wake_all_islands(mut commands: Commands, islands: Res<PhysicsIslands>) {
+///
+/// (place-99) Each island woken is also marked awake for this step, as `wake_on_changed` does: the wake is applied
+/// before `sleep_islands` in the same chain, which otherwise finds the island awake but not in the bit vector (its
+/// bodies were still asleep when `update_sleeping_states` ran) and puts it straight back to sleep, so a change of
+/// gravity woke nothing.
+fn wake_all_islands(
+    mut commands: Commands,
+    islands: Res<PhysicsIslands>,
+    mut awake_island_bit_vec: ResMut<AwakeIslandBitVec>,
+) {
     let sleeping_islands: Vec<IslandId> = islands
         .iter()
         .filter_map(|island| island.is_sleeping.then_some(island.id))
         .collect();
+    for id in &sleeping_islands {
+        awake_island_bit_vec.set_and_grow(id.0 as usize);
+    }
 
     if !sleeping_islands.is_empty() {
         commands.queue(WakeIslands(sleeping_islands));
