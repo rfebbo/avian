@@ -646,7 +646,12 @@ fn solve_continuous(
             return;
         }
 
-        let ccd = fast.ccd.copied().unwrap_or_default();
+        // place-99: swept CCD is opt-in, as in 0.7. A body with no `SweptCcd` is not swept; upstream sweeps every
+        // dynamic body against static and kinematic ones by default, which for a thin hull bobbing on the water (or
+        // dragged) cost a quarter of a second each second in the time-of-impact sweeps.
+        let Some(ccd) = fast.ccd.copied() else {
+            return;
+        };
 
         if ccd.filter.is_empty() {
             return;
