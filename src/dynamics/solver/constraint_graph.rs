@@ -155,6 +155,125 @@ pub struct ConstraintGraph {
     /// [`ContactGraph`]: crate::collision::contact_types::ContactGraph
     #[reflect(ignore)]
     contact_handles: Vec<ManifoldConstraintHandles>,
+
+    /// The contact constraints split by the bodies they move (place-99), so that constraints that share no body can
+    /// be solved on separate threads. See [`SolveGroups`].
+    #[reflect(ignore)]
+    #[cfg_attr(feature = "serialize", serde(skip))]
+    pub solve_groups: SolveGroups,
+}
+
+/// **The contact constraints, grouped by the bodies they move** (place-99, 2026-12-17).
+///
+/// The overflow color holds the constraints that found no color, and it was solved serially on one thread. A body
+/// with many manifolds — a motor's rotor held in its housing by contact alone, 60 to 80 manifolds of segment against
+/// segment — uses up every color it can be in, and the rest of its manifolds overflow. With sixteen motors in
+/// place-99's server benchmark, 710 of 1,060 contact constraints were in the overflow color; and the colors, about
+/// 20 constraints each, were each under the length run in parallel (64). The solver's warm start, solve and relax
+/// passes ran on one thread.
+///
+/// Constraints that share no solver body do not affect each other, whatever order they run in. So the constraints
+/// are split into groups joined by the (non-static) bodies they share, each group keeping its constraints in the
+/// order the solver runs them (the overflow color first, then the colors in order), and the groups run on separate
+/// threads. Within a body nothing changes order, so the result is exactly the serial one.
+#[derive(Clone, Debug, Default)]
+pub struct SolveGroups {
+    /// Every constraint as (color, index in the color), group after group, each group in solving order.
+    pub order: Vec<(u8, u32)>,
+    /// Each group's range in `order`.
+    pub ranges: Vec<(u32, u32)>,
+    /// The most constraints in one group.
+    pub largest: u32,
+}
+
+impl SolveGroups {
+    /// Groups the constraints of `colors`, in solving order, by the bodies they share.
+    pub fn build(&mut self, colors: &[GraphColor]) {
+        self.order.clear();
+        self.ranges.clear();
+        self.largest = 0;
+        let solving = core::iter::once(COLOR_OVERFLOW_INDEX).chain(0..COLOR_OVERFLOW_INDEX);
+        let n: usize = colors.iter().map(|c| c.contact_constraints.len()).sum();
+        if n == 0 {
+            return;
+        }
+        // Union-find over the bodies, keyed by body index.
+        let mut parent: bevy::platform::collections::HashMap<u32, u32> = Default::default();
+        fn find(parent: &mut bevy::platform::collections::HashMap<u32, u32>, x: u32) -> u32 {
+            let mut r = x;
+            while let Some(&p) = parent.get(&r) {
+                if p == r {
+                    break;
+                }
+                r = p;
+            }
+            let mut y = x;
+            while y != r {
+                let p = parent[&y];
+                parent.insert(y, r);
+                y = p;
+            }
+            r
+        }
+        for k in solving.clone() {
+            for c in &colors[k].contact_constraints {
+                let (a, b) = (c.body_index1.0, c.body_index2.0);
+                for x in [a, b] {
+                    if x != u32::MAX {
+                        parent.entry(x).or_insert(x);
+                    }
+                }
+                if a != u32::MAX && b != u32::MAX {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    if ra != rb {
+                        parent.insert(ra, rb);
+                    }
+                }
+            }
+        }
+        // Each constraint's group, numbered in order of first appearance; one with no body of its own (none should
+        // reach the solver) is a group alone.
+        let mut group_of_root: bevy::platform::collections::HashMap<u32, u32> = Default::default();
+        let mut group: Vec<u32> = Vec::with_capacity(n);
+        let mut count: Vec<u32> = Vec::new();
+        for k in solving.clone() {
+            for c in &colors[k].contact_constraints {
+                let (a, b) = (c.body_index1.0, c.body_index2.0);
+                let body = if a != u32::MAX { a } else { b };
+                let g = if body == u32::MAX {
+                    count.push(0);
+                    count.len() as u32 - 1
+                } else {
+                    let r = find(&mut parent, body);
+                    *group_of_root.entry(r).or_insert_with(|| {
+                        count.push(0);
+                        count.len() as u32 - 1
+                    })
+                };
+                count[g as usize] += 1;
+                group.push(g);
+            }
+        }
+        // A counting sort by group: stable, so each group keeps the solving order.
+        let mut start = Vec::with_capacity(count.len());
+        let mut at = 0u32;
+        for &c in &count {
+            start.push(at);
+            self.ranges.push((at, at + c));
+            self.largest = self.largest.max(c);
+            at += c;
+        }
+        self.order.resize(n, (0, 0));
+        let mut i = 0usize;
+        for k in solving {
+            for j in 0..colors[k].contact_constraints.len() {
+                let s = &mut start[group[i] as usize];
+                self.order[*s as usize] = (k as u8, j as u32);
+                *s += 1;
+                i += 1;
+            }
+        }
+    }
 }
 
 impl Default for ConstraintGraph {
@@ -185,6 +304,7 @@ impl ConstraintGraph {
         Self {
             colors,
             contact_handles: Vec::new(),
+            solve_groups: SolveGroups::default(),
         }
     }
 

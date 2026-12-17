@@ -633,6 +633,12 @@ pub struct SolverConfig {
     /// place-99: the frequency of a [`StiffContacts`] body's contacts, as a share of a quarter of the *substep* rate
     /// (Box2D's bound). Default: `1.0`.
     pub stiff_contact_frequency_factor: f32,
+
+    /// place-99: whether contact constraints that share no body are solved on separate threads, a group of
+    /// connected bodies to a thread ([`SolveGroups`](super::constraint_graph::SolveGroups)). The result is the same
+    /// either way; off, the overflow color runs on one thread and each color is split only past 64 constraints.
+    /// Default: `true`.
+    pub solve_groups_in_parallel: bool,
 }
 
 impl Default for SolverConfig {
@@ -648,6 +654,7 @@ impl Default for SolverConfig {
             weld_frequency_factor: 1.0,
             stiff_contact_damping_ratio: 5.0,
             stiff_contact_frequency_factor: 1.0,
+            solve_groups_in_parallel: true,
         }
     }
 }
@@ -820,12 +827,99 @@ fn prepare_contact_constraints(
         }
     });
 
+    // The constraints grouped by the bodies they move, to be solved a group to a thread (`for_each_constraint`).
+    let graph = &mut *constraint_graph;
+    graph.solve_groups.build(&graph.colors);
+
     diagnostics.prepare_constraints += start.elapsed();
     diagnostics.contact_constraint_count = constraint_graph
         .colors
         .iter()
         .map(|color| color.contact_constraints.len())
         .sum::<usize>() as u32;
+}
+
+/// The least contact constraints worth handing out to threads by group (place-99): below it, spawning the tasks costs
+/// more than the solving. Measured on a 16-thread Ryzen (place-99's server benchmark, 2026-12-17).
+const GROUPS_PARALLEL_MIN: usize = 128;
+
+/// **Runs `f` on every contact constraint, in the solver's order**: the overflow color serially, then each color in
+/// parallel (as Avian does) — or, when there are enough constraints in groups that share no body
+/// ([`SolveGroups`](super::constraint_graph::SolveGroups)) and no group holds more than half of them, a batch of
+/// groups to each thread, each group in the solver's order. Constraints that share no body do not affect each other,
+/// so the result is the serial one.
+#[allow(unused_variables)]
+fn for_each_constraint<F>(graph: &mut ConstraintGraph, by_groups: bool, f: F)
+where
+    F: Fn(&mut ContactConstraint) + Send + Sync,
+{
+    #[cfg(feature = "parallel")]
+    {
+        let pool = bevy::tasks::ComputeTaskPool::get();
+        let threads = pool.thread_num();
+        let groups = &graph.solve_groups;
+        let total = groups.order.len();
+        let matches = total == graph.colors.iter().map(|c| c.contact_constraints.len()).sum::<usize>();
+        if threads > 1
+            && by_groups
+            && matches
+            && groups.ranges.len() >= 2
+            && total >= GROUPS_PARALLEL_MIN
+            && (groups.largest as usize) * 2 <= total
+        {
+            #[derive(Clone, Copy)]
+            struct Ptrs([*mut ContactConstraint; crate::dynamics::solver::constraint_graph::GRAPH_COLOR_COUNT]);
+            // SAFETY: each task touches only the constraints of its own groups, and no constraint is in two groups;
+            // the groups share no body, so no two tasks touch the same solver body either.
+            unsafe impl Send for Ptrs {}
+            unsafe impl Sync for Ptrs {}
+            let mut ptrs = [core::ptr::null_mut(); crate::dynamics::solver::constraint_graph::GRAPH_COLOR_COUNT];
+            for (p, c) in ptrs.iter_mut().zip(graph.colors.iter_mut()) {
+                *p = c.contact_constraints.as_mut_ptr();
+            }
+            let ptrs = Ptrs(ptrs);
+            let target = total.div_ceil(threads).max(1);
+            let f = &f;
+            let order = &groups.order;
+            let ranges = &groups.ranges;
+            pool.scope(|scope| {
+                let mut from = 0usize;
+                let mut size = 0usize;
+                for (k, &(a, b)) in ranges.iter().enumerate() {
+                    size += (b - a) as usize;
+                    if size >= target || k + 1 == ranges.len() {
+                        let batch = &ranges[from..=k];
+                        scope.spawn(async move {
+                            let ptrs = ptrs;
+                            for &(a, b) in batch {
+                                for &(color, i) in &order[a as usize..b as usize] {
+                                    // SAFETY: in bounds (the groups were built from these colors, unchanged since)
+                                    // and this task's alone.
+                                    f(unsafe { &mut *ptrs.0[color as usize].add(i as usize) });
+                                }
+                            }
+                        });
+                        from = k + 1;
+                        size = 0;
+                    }
+                }
+            });
+            return;
+        }
+    }
+    // Overflow constraints serially. They have lower priority, so they are solved first.
+    for constraint in graph.colors[COLOR_OVERFLOW_INDEX].contact_constraints.iter_mut() {
+        f(constraint);
+    }
+    // Then each color in parallel.
+    for color in graph
+        .colors
+        .iter_mut()
+        .take(COLOR_OVERFLOW_INDEX)
+        .filter(|color| !color.contact_constraints.is_empty())
+    {
+        crate::utils::par_for_each(&mut color.contact_constraints, 64, |_i, constraint| f(constraint));
+    }
 }
 
 /// Warm starts the solver by applying the impulses from the previous frame or substep.
@@ -841,25 +935,10 @@ fn warm_start(
 
     let access = solver_bodies.access();
 
-    // Warm start overflow constraints serially. They have lower priority, so they are solved first.
-    for constraint in constraint_graph.colors[COLOR_OVERFLOW_INDEX]
-        .contact_constraints
-        .iter_mut()
-    {
-        warm_start_internal(&access, constraint, solver_config.warm_start_coefficient);
-    }
-
-    // Warm start constraints in each color in parallel.
-    for color in constraint_graph
-        .colors
-        .iter_mut()
-        .take(COLOR_OVERFLOW_INDEX)
-        .filter(|color| !color.contact_constraints.is_empty())
-    {
-        crate::utils::par_for_each(&mut color.contact_constraints, 64, |_i, constraint| {
-            warm_start_internal(&access, constraint, solver_config.warm_start_coefficient);
-        });
-    }
+    let coefficient = solver_config.warm_start_coefficient;
+    for_each_constraint(&mut constraint_graph, solver_config.solve_groups_in_parallel, |constraint| {
+        warm_start_internal(&access, constraint, coefficient);
+    });
 
     diagnostics.warm_start += start.elapsed();
 }
@@ -932,35 +1011,9 @@ fn solve_contacts<const USE_BIAS: bool>(
 
     let access = solver_bodies.access();
 
-    // Solve overflow constraints serially. They have lower priority, so they are solved first.
-    for constraint in constraint_graph.colors[COLOR_OVERFLOW_INDEX]
-        .contact_constraints
-        .iter_mut()
-    {
-        solve_contacts_internal::<USE_BIAS>(
-            &access,
-            constraint,
-            max_overlap_solve_speed,
-            delta_secs,
-        );
-    }
-
-    // Solve contact constraints in each color in parallel.
-    for color in constraint_graph
-        .colors
-        .iter_mut()
-        .take(COLOR_OVERFLOW_INDEX)
-        .filter(|color| !color.contact_constraints.is_empty())
-    {
-        crate::utils::par_for_each(&mut color.contact_constraints, 64, |_i, constraint| {
-            solve_contacts_internal::<USE_BIAS>(
-                &access,
-                constraint,
-                max_overlap_solve_speed,
-                delta_secs,
-            );
-        });
-    }
+    for_each_constraint(&mut constraint_graph, solver_config.solve_groups_in_parallel, |constraint| {
+        solve_contacts_internal::<USE_BIAS>(&access, constraint, max_overlap_solve_speed, delta_secs);
+    });
 
     if USE_BIAS {
         diagnostics.solve_constraints += start.elapsed();
@@ -1037,35 +1090,10 @@ fn solve_restitution(
 
     let access = solver_bodies.access();
 
-    // Solve restitution for overflow constraints serially. They have lower priority, so they are solved first.
-    for constraint in constraint_graph.colors[COLOR_OVERFLOW_INDEX]
-        .contact_constraints
-        .iter_mut()
-    {
-        solve_restitution_internal(
-            &access,
-            constraint,
-            threshold,
-            solver_config.restitution_iterations,
-        );
-    }
-
-    // Solve restitution for contact constraints in each color in parallel.
-    for color in constraint_graph
-        .colors
-        .iter_mut()
-        .take(COLOR_OVERFLOW_INDEX)
-        .filter(|color| !color.contact_constraints.is_empty())
-    {
-        crate::utils::par_for_each(&mut color.contact_constraints, 64, |_i, constraint| {
-            solve_restitution_internal(
-                &access,
-                constraint,
-                threshold,
-                solver_config.restitution_iterations,
-            );
-        });
-    }
+    let iterations = solver_config.restitution_iterations;
+    for_each_constraint(&mut constraint_graph, solver_config.solve_groups_in_parallel, |constraint| {
+        solve_restitution_internal(&access, constraint, threshold, iterations);
+    });
 
     diagnostics.apply_restitution += start.elapsed();
 }

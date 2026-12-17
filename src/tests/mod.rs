@@ -184,6 +184,55 @@ fn cubes_simulation_is_locally_deterministic() {
     }
 }
 
+/// **Contacts solved a group to a thread come out as they do on one** (place-99, 2026-12-17): sixteen piles of boxes far
+/// apart, each its own group of bodies, run with `solve_groups_in_parallel` on and off, end with every box in exactly
+/// the same place — and on, the groups were split across threads.
+#[test]
+#[cfg(all(feature = "3d", feature = "default-collider"))]
+fn contacts_solved_by_group_match_the_serial_solve() {
+    fn run(by_groups: bool) -> (Vec<(Id, Transform)>, usize, usize) {
+        let mut app = create_app();
+        app.insert_resource(crate::dynamics::solver::SolverConfig { solve_groups_in_parallel: by_groups, ..default() });
+        app.add_systems(Startup, |mut commands: Commands| {
+            let mut next = 0;
+            commands.spawn((RigidBody::Static, Position(RVector::NEG_Y), Collider::cuboid(400.0, 1.0, 400.0)));
+            for pile in 0..16 {
+                let (px, pz) = ((pile % 4) as Real * 20.0 - 30.0, (pile / 4) as Real * 20.0 - 30.0);
+                for level in 0..8 {
+                    for k in 0..2 {
+                        commands.spawn((
+                            Transform::default(),
+                            RigidBody::Dynamic,
+                            Position(RVector::new(px + k as Real * 0.3, 0.6 + level as Real * 1.05, pz + level as Real * 0.05)),
+                            Collider::cuboid(1.0, 1.0, 1.0),
+                            Id(next),
+                        ));
+                        next += 1;
+                    }
+                }
+            }
+        });
+        app.update();
+        let mut seen = (0, 0);
+        for _ in 0..120 {
+            tick_app(&mut app, 1.0 / 60.0);
+            let groups = &app.world().resource::<crate::dynamics::solver::constraint_graph::ConstraintGraph>().solve_groups;
+            if groups.ranges.len() > seen.0 {
+                seen = (groups.ranges.len(), groups.order.len());
+            }
+        }
+        let mut bodies: Vec<(Id, Transform)> =
+            app.world_mut().query::<(&Id, &Transform)>().iter(app.world()).map(|(id, t)| (*id, *t)).collect();
+        bodies.sort_by_key(|b| b.0);
+        (bodies, seen.0, seen.1)
+    }
+    let (serial, _, _) = run(false);
+    assert!(bevy::tasks::ComputeTaskPool::get().thread_num() > 1, "one thread: nothing to compare");
+    let (grouped, groups, constraints) = run(true);
+    assert!(groups >= 16 && constraints >= 128, "{groups} groups of {constraints} constraints: not split");
+    assert_eq!(serial, grouped);
+}
+
 #[test]
 fn no_ambiguity_errors() {
     #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
