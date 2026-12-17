@@ -830,6 +830,8 @@ fn prepare_contact_constraints(
     // The constraints grouped by the bodies they move, to be solved a group to a thread (`for_each_constraint`).
     let graph = &mut *constraint_graph;
     graph.solve_groups.build(&graph.colors);
+    #[cfg(feature = "parallel")]
+    graph.solve_groups.deal(bevy::tasks::ComputeTaskPool::get().thread_num());
 
     diagnostics.prepare_constraints += start.elapsed();
     diagnostics.contact_constraint_count = constraint_graph
@@ -878,30 +880,22 @@ where
                 *p = c.contact_constraints.as_mut_ptr();
             }
             let ptrs = Ptrs(ptrs);
-            let target = total.div_ceil(threads).max(1);
             let f = &f;
             let order = &groups.order;
             let ranges = &groups.ranges;
             pool.scope(|scope| {
-                let mut from = 0usize;
-                let mut size = 0usize;
-                for (k, &(a, b)) in ranges.iter().enumerate() {
-                    size += (b - a) as usize;
-                    if size >= target || k + 1 == ranges.len() {
-                        let batch = &ranges[from..=k];
-                        scope.spawn(async move {
-                            let ptrs = ptrs;
-                            for &(a, b) in batch {
-                                for &(color, i) in &order[a as usize..b as usize] {
-                                    // SAFETY: in bounds (the groups were built from these colors, unchanged since)
-                                    // and this task's alone.
-                                    f(unsafe { &mut *ptrs.0[color as usize].add(i as usize) });
-                                }
+                for batch in groups.batches.iter().filter(|b| !b.is_empty()) {
+                    scope.spawn(async move {
+                        let ptrs = ptrs;
+                        for &g in batch {
+                            let (a, b) = ranges[g as usize];
+                            for &(color, i) in &order[a as usize..b as usize] {
+                                // SAFETY: in bounds (the groups were built from these colors, unchanged since)
+                                // and this task's alone.
+                                f(unsafe { &mut *ptrs.0[color as usize].add(i as usize) });
                             }
-                        });
-                        from = k + 1;
-                        size = 0;
-                    }
+                        }
+                    });
                 }
             });
             return;

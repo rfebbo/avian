@@ -184,6 +184,11 @@ pub struct SolveGroups {
     pub ranges: Vec<(u32, u32)>,
     /// The most constraints in one group.
     pub largest: u32,
+    /// Each group's work: its constraints' contact points (at least one a constraint).
+    pub weights: Vec<u32>,
+    /// The groups dealt to the threads, the heaviest first, each to the batch with the least work so far
+    /// ([`SolveGroups::deal`]). A batch's groups are in no particular order: they share no body.
+    pub batches: Vec<Vec<u32>>,
 }
 
 impl SolveGroups {
@@ -191,6 +196,8 @@ impl SolveGroups {
     pub fn build(&mut self, colors: &[GraphColor]) {
         self.order.clear();
         self.ranges.clear();
+        self.weights.clear();
+        self.batches.clear();
         self.largest = 0;
         let solving = core::iter::once(COLOR_OVERFLOW_INDEX).chain(0..COLOR_OVERFLOW_INDEX);
         let n: usize = colors.iter().map(|c| c.contact_constraints.len()).sum();
@@ -236,21 +243,25 @@ impl SolveGroups {
         let mut group_of_root: bevy::platform::collections::HashMap<u32, u32> = Default::default();
         let mut group: Vec<u32> = Vec::with_capacity(n);
         let mut count: Vec<u32> = Vec::new();
+        let mut weight: Vec<u32> = Vec::new();
         for k in solving.clone() {
             for c in &colors[k].contact_constraints {
                 let (a, b) = (c.body_index1.0, c.body_index2.0);
                 let body = if a != u32::MAX { a } else { b };
                 let g = if body == u32::MAX {
                     count.push(0);
+                    weight.push(0);
                     count.len() as u32 - 1
                 } else {
                     let r = find(&mut parent, body);
                     *group_of_root.entry(r).or_insert_with(|| {
                         count.push(0);
+                        weight.push(0);
                         count.len() as u32 - 1
                     })
                 };
                 count[g as usize] += 1;
+                weight[g as usize] += (c.points.len() as u32).max(1);
                 group.push(g);
             }
         }
@@ -263,6 +274,7 @@ impl SolveGroups {
             self.largest = self.largest.max(c);
             at += c;
         }
+        self.weights = weight;
         self.order.resize(n, (0, 0));
         let mut i = 0usize;
         for k in solving {
@@ -272,6 +284,24 @@ impl SolveGroups {
                 *s += 1;
                 i += 1;
             }
+        }
+    }
+
+    /// **Deals the groups to `n` batches**, the heaviest group first, each to the batch with the least work so far. Dealt
+    /// in solving order as they came (2026-12-17, dd91b584), a batch was filled to its share and then given the next
+    /// group whole, up to 64 constraints more: with sixteen threads on place-99's server benchmark the slowest batch took
+    /// 79 us of a contact pass whose batches averaged 35.
+    pub fn deal(&mut self, n: usize) {
+        self.batches.clear();
+        let n = n.min(self.ranges.len()).max(1);
+        let mut by_weight: Vec<u32> = (0..self.ranges.len() as u32).collect();
+        by_weight.sort_by(|a, b| self.weights[*b as usize].cmp(&self.weights[*a as usize]).then(a.cmp(b)));
+        let mut load = alloc::vec![0u64; n];
+        self.batches.resize_with(n, Vec::new);
+        for g in by_weight {
+            let (k, _) = load.iter().enumerate().min_by_key(|(k, l)| (**l, *k)).unwrap();
+            load[k] += self.weights[g as usize] as u64;
+            self.batches[k].push(g);
         }
     }
 }
