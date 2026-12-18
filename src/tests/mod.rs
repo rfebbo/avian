@@ -233,6 +233,62 @@ fn contacts_solved_by_group_match_the_serial_solve() {
     assert_eq!(serial, grouped);
 }
 
+/// **Joints solved a group to a thread come out as they do on one** (place-99, 2026-12-17): thirty-two chains of twelve
+/// links swinging from their own anchors, each link turned by a motor, run with `solve_groups_in_parallel` on and off,
+/// end with every link in exactly the same place — and on, the joints were split across threads.
+#[test]
+#[cfg(feature = "3d")]
+fn joints_solved_by_group_match_the_serial_solve() {
+    fn run(by_groups: bool) -> (Vec<(Id, Transform)>, bool) {
+        let mut app = create_app();
+        app.insert_resource(crate::dynamics::solver::SolverConfig { solve_groups_in_parallel: by_groups, ..default() });
+        app.add_systems(Startup, |mut commands: Commands| {
+            let mut next = 0;
+            for chain in 0..32 {
+                let (px, pz) = ((chain % 8) as Real * 30.0, (chain / 8) as Real * 30.0);
+                let mut last = commands.spawn((RigidBody::Static, Position(RVector::new(px, 20.0, pz)))).id();
+                for link in 1..=12 {
+                    let body = commands
+                        .spawn((
+                            Transform::default(),
+                            RigidBody::Dynamic,
+                            Position(RVector::new(px + link as Real * 0.5, 20.0, pz + chain as Real * 0.01)),
+                            Mass(1.0),
+                            AngularInertia::new(Vec3::splat(0.1)),
+                            Id(next),
+                        ))
+                        .id();
+                    next += 1;
+                    commands.spawn(RevoluteJoint::new(last, body).with_motor(AngularMotor {
+                        target_velocity: 0.5 + link as f32 * 0.1,
+                        max_torque: 5.0,
+                        motor_model: MotorModel::AccelerationBased { stiffness: 0.0, damping: 1.0 },
+                        ..default()
+                    }));
+                    last = body;
+                }
+            }
+        });
+        app.update();
+        let mut split = false;
+        for _ in 0..120 {
+            tick_app(&mut app, 1.0 / 60.0);
+            split |= app.world().resource::<crate::dynamics::solver::xpbd::XpbdJointGroups<RevoluteJoint>>().parallel;
+        }
+        let mut bodies: Vec<(Id, Transform)> =
+            app.world_mut().query::<(&Id, &Transform)>().iter(app.world()).map(|(id, t)| (*id, *t)).collect();
+        bodies.sort_by_key(|b| b.0);
+        (bodies, split)
+    }
+    let (serial, split_off) = run(false);
+    assert!(!split_off, "split with solve_groups_in_parallel off");
+    assert!(bevy::tasks::ComputeTaskPool::get().thread_num() > 1, "one thread: nothing to compare");
+    let (grouped, split) = run(true);
+    assert!(split, "384 joints in 32 chains: not split");
+    assert!(serial.iter().all(|(_, t)| t.translation.is_finite()), "a link flew off");
+    assert_eq!(serial, grouped);
+}
+
 #[test]
 fn no_ambiguity_errors() {
     #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]

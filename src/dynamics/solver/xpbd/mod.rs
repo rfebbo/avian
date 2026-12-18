@@ -295,7 +295,7 @@
 
 mod plugin;
 pub use plugin::{
-    XpbdSolverPlugin, XpbdSolverSystems, XpbdVelocityProjection, prepare_xpbd_joint,
+    JOINTS_PARALLEL_MIN, XpbdJointGroups, XpbdSolverPlugin, XpbdSolverSystems, XpbdVelocityProjection, prepare_xpbd_joint,
     solve_xpbd_joint, warm_start_xpbd_motors,
 };
 

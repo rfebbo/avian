@@ -29,6 +29,13 @@ impl Plugin for XpbdSolverPlugin {
         app.register_required_components::<PrismaticJoint, PrismaticJointSolverData>();
         app.register_required_components::<DistanceJoint, DistanceJointSolverData>();
 
+        app.init_resource::<XpbdJointGroups<FixedJoint>>();
+        app.init_resource::<XpbdJointGroups<RevoluteJoint>>();
+        #[cfg(feature = "3d")]
+        app.init_resource::<XpbdJointGroups<SphericalJoint>>();
+        app.init_resource::<XpbdJointGroups<PrismaticJoint>>();
+        app.init_resource::<XpbdJointGroups<DistanceJoint>>();
+
         // Configure scheduling.
         app.configure_sets(
             SubstepSchedule,
@@ -153,16 +160,196 @@ pub enum XpbdSolverSystems {
 #[reflect(Component, Debug, Default, PartialEq)]
 pub struct XpbdVelocityProjection;
 
-/// Iterates through the XPBD joints of a given type and solves them.
+/// place-99: **the joints of one type, grouped by the bodies they move** (2026-12-17), so that a group goes to a thread
+/// when there are enough of them ([`JOINTS_PARALLEL_MIN`]). Joints that share no solver body do not affect each other,
+/// and each group keeps the order the serial loop solves them in, so the result is the serial one. On place-99's server
+/// benchmark with 256 cars (2,124 joints) the revolute joints' solve was 4.2 ms a frame, the largest part of the physics.
+/// Built once a step, in [`prepare_xpbd_joint`].
+#[derive(Resource)]
+pub struct XpbdJointGroups<C> {
+    /// Every joint, group after group, each group in the serial loop's order.
+    pub order: Vec<Entity>,
+    /// Each group's range in `order`.
+    pub ranges: Vec<(u32, u32)>,
+    /// The groups dealt to the threads, heaviest first (`constraint_graph::deal`).
+    pub batches: Vec<Vec<u32>>,
+    /// Whether this step's joints of the type are solved a batch to a thread.
+    pub parallel: bool,
+    _marker: core::marker::PhantomData<fn() -> C>,
+}
+
+impl<C> Default for XpbdJointGroups<C> {
+    fn default() -> Self {
+        Self { order: Vec::new(), ranges: Vec::new(), batches: Vec::new(), parallel: false, _marker: core::marker::PhantomData }
+    }
+}
+
+/// place-99: the fewest joints of one type solved a group to a thread. A threaded pass costs about 30 us to start and
+/// join on sixteen threads, and a joint about 130 ns to solve: under a few hundred, one thread is faster.
+pub const JOINTS_PARALLEL_MIN: usize = 256;
+
+impl<C> XpbdJointGroups<C> {
+    /// Groups `joints` (entity and its two solver bodies, in the serial loop's order) by the bodies they share.
+    fn build(&mut self, joints: &[(Entity, SolverBodyIndex, SolverBodyIndex)], allowed: bool) {
+        self.order.clear();
+        self.ranges.clear();
+        self.batches.clear();
+        self.parallel = false;
+        #[cfg(feature = "parallel")]
+        let threads = bevy::tasks::ComputeTaskPool::get().thread_num();
+        #[cfg(not(feature = "parallel"))]
+        let threads = 1;
+        if !allowed || threads < 2 || joints.len() < JOINTS_PARALLEL_MIN {
+            return;
+        }
+        let mut parent: bevy::platform::collections::HashMap<u32, u32> = Default::default();
+        fn find(parent: &mut bevy::platform::collections::HashMap<u32, u32>, x: u32) -> u32 {
+            let mut r = x;
+            while let Some(&p) = parent.get(&r) {
+                if p == r {
+                    break;
+                }
+                r = p;
+            }
+            let mut y = x;
+            while y != r {
+                let p = parent[&y];
+                parent.insert(y, r);
+                y = p;
+            }
+            r
+        }
+        let valid = |i: SolverBodyIndex| i != SolverBodyIndex::INVALID;
+        for &(_, a, b) in joints {
+            for x in [a, b] {
+                if valid(x) {
+                    parent.entry(x.0).or_insert(x.0);
+                }
+            }
+            if valid(a) && valid(b) {
+                let (ra, rb) = (find(&mut parent, a.0), find(&mut parent, b.0));
+                if ra != rb {
+                    parent.insert(ra, rb);
+                }
+            }
+        }
+        let mut group_of_root: bevy::platform::collections::HashMap<u32, u32> = Default::default();
+        let mut group: Vec<u32> = Vec::with_capacity(joints.len());
+        let mut count: Vec<u32> = Vec::new();
+        for &(_, a, b) in joints {
+            let body = if valid(a) { Some(a.0) } else if valid(b) { Some(b.0) } else { None };
+            let g = match body {
+                None => {
+                    count.push(0);
+                    count.len() as u32 - 1
+                }
+                Some(body) => {
+                    let r = find(&mut parent, body);
+                    *group_of_root.entry(r).or_insert_with(|| {
+                        count.push(0);
+                        count.len() as u32 - 1
+                    })
+                }
+            };
+            count[g as usize] += 1;
+            group.push(g);
+        }
+        let largest = count.iter().copied().max().unwrap_or(0) as usize;
+        if count.len() < 2 || largest * 2 > joints.len() {
+            return;
+        }
+        // A counting sort by group: stable, so each group keeps the serial order.
+        let mut start = Vec::with_capacity(count.len());
+        let mut at = 0u32;
+        for &c in &count {
+            start.push(at);
+            self.ranges.push((at, at + c));
+            at += c;
+        }
+        self.order.resize(joints.len(), Entity::PLACEHOLDER);
+        for (k, &(e, _, _)) in joints.iter().enumerate() {
+            let s = &mut start[group[k] as usize];
+            self.order[*s as usize] = e;
+            *s += 1;
+        }
+        self.batches = crate::dynamics::solver::constraint_graph::deal(&count, threads);
+        self.parallel = self.batches.len() > 1;
+    }
+
+    /// Runs `f` on every joint of the type, a batch of groups to a thread (only when [`Self::parallel`]).
+    #[cfg(feature = "parallel")]
+    fn for_each_parallel(&self, f: impl Fn(Entity, &mut SolverBody, &mut SolverBody) + Send + Sync) {
+        let f = &f;
+        bevy::tasks::ComputeTaskPool::get().scope(|scope| {
+            for batch in &self.batches {
+                scope.spawn(async move {
+                    let mut dummy1 = SolverBody::default();
+                    let mut dummy2 = SolverBody::default();
+                    for &g in batch {
+                        let (a, b) = self.ranges[g as usize];
+                        for &e in &self.order[a as usize..b as usize] {
+                            f(e, &mut dummy1, &mut dummy2);
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// The two solver bodies of a joint and their inertias, a dummy for a body with none (static), and the one with the
+/// lower dominance treated as static. `None` when both are the same body.
+///
+/// SAFETY: no other thread may be using either body (they are this joint's group's alone, or joints run serially).
+#[inline]
+unsafe fn joint_bodies<'a>(
+    access: &'a crate::dynamics::solver::solver_body::SolverBodiesAccess<'_>,
+    index1: SolverBodyIndex,
+    index2: SolverBodyIndex,
+    dummy1: &'a mut SolverBody,
+    dummy2: &'a mut SolverBody,
+) -> Option<([&'a mut SolverBody; 2], [&'a SolverBodyInertia; 2])> {
+    if index1 == index2 {
+        return None;
+    }
+    let (mut body1, mut inertia1) = (dummy1, &SolverBodyInertia::DUMMY);
+    let (mut body2, mut inertia2) = (dummy2, &SolverBodyInertia::DUMMY);
+    // SAFETY: the two jointed bodies are distinct, and the caller's.
+    let (b1, b2) = unsafe { access.get_pair_unchecked_mut(index1, index2) };
+    if let Some((body, inertia)) = b1 {
+        body1 = body;
+        inertia1 = inertia;
+    }
+    if let Some((body, inertia)) = b2 {
+        body2 = body;
+        inertia2 = inertia;
+    }
+    // If a body has a higher dominance, it is treated as a static or kinematic body.
+    match (inertia1.dominance() - inertia2.dominance()).cmp(&0) {
+        Ordering::Greater => inertia1 = &SolverBodyInertia::DUMMY,
+        Ordering::Less => inertia2 = &SolverBodyInertia::DUMMY,
+        _ => {}
+    }
+    Some(([body1, body2], [inertia1, inertia2]))
+}
+
+/// Iterates through the XPBD joints of a given type and prepares them; and groups them for the threads
+/// ([`XpbdJointGroups`]).
 pub fn prepare_xpbd_joint<
     C: Component<Mutability = Mutable> + EntityConstraint<2> + XpbdConstraint<2>,
 >(
     bodies: Query<RigidBodyQueryReadOnly, Without<RigidBodyDisabled>>,
-    mut joints: Query<(&mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>, NotWeldedWithContacts)>,
+    mut joints: Query<(Entity, &mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>, NotWeldedWithContacts)>,
+    index_query: Query<&SolverBodyIndex, Without<RigidBodyDisabled>>,
+    // (Optional: a custom constraint using these systems without the resource is solved serially.)
+    groups: Option<ResMut<XpbdJointGroups<C>>>,
+    solver_config: Res<SolverConfig>,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
 {
-    for (mut joint, mut solver_data) in &mut joints {
+    let mut listed: Vec<(Entity, SolverBodyIndex, SolverBodyIndex)> = Vec::new();
+    let grouping = groups.is_some();
+    for (entity, mut joint, mut solver_data) in &mut joints {
         // Clear the Lagrange multipliers.
         solver_data.clear_lagrange_multipliers();
 
@@ -170,6 +357,14 @@ pub fn prepare_xpbd_joint<
         if let Ok([body1, body2]) = bodies.get_many(joint.entities()) {
             joint.prepare([&body1, &body2], &mut solver_data);
         }
+        if grouping {
+            let [e1, e2] = joint.entities();
+            let index = |e: Entity| index_query.get(e).copied().unwrap_or(SolverBodyIndex::INVALID);
+            listed.push((entity, index(e1), index(e2)));
+        }
+    }
+    if let Some(mut groups) = groups {
+        groups.build(&listed, solver_config.solve_groups_in_parallel);
     }
 }
 
@@ -180,6 +375,7 @@ pub fn solve_xpbd_joint<
     mut solver_bodies: ResMut<SolverBodies>,
     index_query: Query<&SolverBodyIndex, Without<RigidBodyDisabled>>,
     mut joints: Query<(&mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>, NotWeldedWithContacts)>,
+    groups: Option<Res<XpbdJointGroups<C>>>,
     time: Res<Time>,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
@@ -187,55 +383,34 @@ pub fn solve_xpbd_joint<
     let delta_secs = time.delta_secs();
 
     let access = solver_bodies.access();
+    let index = |e: Entity| index_query.get(e).copied().unwrap_or(SolverBodyIndex::INVALID);
+
+    #[cfg(feature = "parallel")]
+    if let Some(groups) = groups.as_ref().filter(|g| g.parallel) {
+        let joints = &joints;
+        let access = &access;
+        let index = &index;
+        groups.for_each_parallel(|e, dummy1, dummy2| {
+            // SAFETY: each joint is one task's alone, and a joint's entity is in one group only.
+            let Ok((mut joint, mut solver_data)) = (unsafe { joints.get_unchecked(e) }) else { return };
+            let [entity1, entity2] = joint.entities();
+            // SAFETY: the joint's bodies are its group's, and the group this task's alone.
+            let Some((bodies, inertias)) = (unsafe { joint_bodies(access, index(entity1), index(entity2), dummy1, dummy2) }) else { return };
+            joint.solve(bodies, inertias, &mut solver_data, delta_secs);
+        });
+        return;
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = &groups;
 
     let mut dummy_body1 = SolverBody::default();
     let mut dummy_body2 = SolverBody::default();
 
     for (mut joint, mut solver_data) in &mut joints {
         let [entity1, entity2] = joint.entities();
-
-        let index1 = index_query
-            .get(entity1)
-            .copied()
-            .unwrap_or(SolverBodyIndex::INVALID);
-        let index2 = index_query
-            .get(entity2)
-            .copied()
-            .unwrap_or(SolverBodyIndex::INVALID);
-
-        if index1 == index2 {
-            continue;
-        }
-
-        let (mut body1, mut inertia1) = (&mut dummy_body1, &SolverBodyInertia::DUMMY);
-        let (mut body2, mut inertia2) = (&mut dummy_body2, &SolverBodyInertia::DUMMY);
-
-        // Get the solver bodies for the two jointed bodies.
-        //
-        // SAFETY: The two jointed bodies are distinct, and joints are processed serially here.
-        let (b1, b2) = unsafe { access.get_pair_unchecked_mut(index1, index2) };
-        if let Some((body, inertia)) = b1 {
-            body1 = body;
-            inertia1 = inertia;
-        }
-        if let Some((body, inertia)) = b2 {
-            body2 = body;
-            inertia2 = inertia;
-        }
-
-        // If a body has a higher dominance, it is treated as a static or kinematic body.
-        match (inertia1.dominance() - inertia2.dominance()).cmp(&0) {
-            Ordering::Greater => inertia1 = &SolverBodyInertia::DUMMY,
-            Ordering::Less => inertia2 = &SolverBodyInertia::DUMMY,
-            _ => {}
-        }
-
-        joint.solve(
-            [body1, body2],
-            [inertia1, inertia2],
-            &mut solver_data,
-            delta_secs,
-        );
+        // SAFETY: joints are processed serially here.
+        let Some((bodies, inertias)) = (unsafe { joint_bodies(&access, index(entity1), index(entity2), &mut dummy_body1, &mut dummy_body2) }) else { continue };
+        joint.solve(bodies, inertias, &mut solver_data, delta_secs);
     }
 }
 
@@ -249,62 +424,46 @@ pub fn warm_start_xpbd_motors<
     mut solver_bodies: ResMut<SolverBodies>,
     index_query: Query<&SolverBodyIndex, Without<RigidBodyDisabled>>,
     mut joints: Query<(&C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>, NotWeldedWithContacts)>,
+    groups: Option<Res<XpbdJointGroups<C>>>,
     time: Res<Time>,
     solver_config: Res<SolverConfig>,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
 {
     let delta_secs = time.delta_secs();
+    let coefficient = solver_config.warm_start_coefficient;
 
     let access = solver_bodies.access();
+    let index = |e: Entity| index_query.get(e).copied().unwrap_or(SolverBodyIndex::INVALID);
+
+    // A motor's warm start is a few multiplies: threaded, its pass is mostly the threads' start and join, and it gained
+    // nothing at 64 cars (about 450 revolute joints). Only past four times the solve's threshold.
+    #[cfg(feature = "parallel")]
+    if let Some(groups) = groups.as_ref().filter(|g| g.parallel && g.order.len() >= 4 * JOINTS_PARALLEL_MIN) {
+        let joints = &joints;
+        let access = &access;
+        let index = &index;
+        groups.for_each_parallel(|e, dummy1, dummy2| {
+            // SAFETY: each joint is one task's alone, and a joint's entity is in one group only.
+            let Ok((joint, mut solver_data)) = (unsafe { joints.get_unchecked(e) }) else { return };
+            let [entity1, entity2] = joint.entities();
+            // SAFETY: the joint's bodies are its group's, and the group this task's alone.
+            let Some((bodies, inertias)) = (unsafe { joint_bodies(access, index(entity1), index(entity2), dummy1, dummy2) }) else { return };
+            joint.warm_start_motors(bodies, inertias, &mut solver_data, delta_secs, coefficient);
+        });
+        return;
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = &groups;
 
     let mut dummy_body1 = SolverBody::default();
     let mut dummy_body2 = SolverBody::default();
 
     for (joint, mut solver_data) in &mut joints {
         let [entity1, entity2] = joint.entities();
-
-        let index1 = index_query
-            .get(entity1)
-            .copied()
-            .unwrap_or(SolverBodyIndex::INVALID);
-        let index2 = index_query
-            .get(entity2)
-            .copied()
-            .unwrap_or(SolverBodyIndex::INVALID);
-
-        if index1 == index2 {
-            continue;
-        }
-
-        let (mut body1, mut inertia1) = (&mut dummy_body1, &SolverBodyInertia::DUMMY);
-        let (mut body2, mut inertia2) = (&mut dummy_body2, &SolverBodyInertia::DUMMY);
-
-        // SAFETY: The two jointed bodies are distinct, and joints are processed serially here.
-        let (b1, b2) = unsafe { access.get_pair_unchecked_mut(index1, index2) };
-        if let Some((body, inertia)) = b1 {
-            body1 = body;
-            inertia1 = inertia;
-        }
-        if let Some((body, inertia)) = b2 {
-            body2 = body;
-            inertia2 = inertia;
-        }
-
-        // If a body has a higher dominance, it is treated as a static or kinematic body.
-        match (inertia1.dominance() - inertia2.dominance()).cmp(&0) {
-            Ordering::Greater => inertia1 = &SolverBodyInertia::DUMMY,
-            Ordering::Less => inertia2 = &SolverBodyInertia::DUMMY,
-            _ => {}
-        }
-
-        joint.warm_start_motors(
-            [body1, body2],
-            [inertia1, inertia2],
-            &mut solver_data,
-            delta_secs,
-            solver_config.warm_start_coefficient,
-        );
+        // SAFETY: joints are processed serially here.
+        let Some((bodies, inertias)) = (unsafe { joint_bodies(&access, index(entity1), index(entity2), &mut dummy_body1, &mut dummy_body2) }) else { continue };
+        joint.warm_start_motors(bodies, inertias, &mut solver_data, delta_secs, coefficient);
     }
 }
 

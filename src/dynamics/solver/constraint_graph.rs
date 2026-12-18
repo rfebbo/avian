@@ -292,18 +292,25 @@ impl SolveGroups {
     /// group whole, up to 64 constraints more: with sixteen threads on place-99's server benchmark the slowest batch took
     /// 79 us of a contact pass whose batches averaged 35.
     pub fn deal(&mut self, n: usize) {
-        self.batches.clear();
-        let n = n.min(self.ranges.len()).max(1);
-        let mut by_weight: Vec<u32> = (0..self.ranges.len() as u32).collect();
-        by_weight.sort_by(|a, b| self.weights[*b as usize].cmp(&self.weights[*a as usize]).then(a.cmp(b)));
-        let mut load = alloc::vec![0u64; n];
-        self.batches.resize_with(n, Vec::new);
-        for g in by_weight {
-            let (k, _) = load.iter().enumerate().min_by_key(|(k, l)| (**l, *k)).unwrap();
-            load[k] += self.weights[g as usize] as u64;
-            self.batches[k].push(g);
-        }
+        self.batches = deal(&self.weights, n);
     }
+}
+
+/// **Groups of work `weights` dealt to `n` batches**, the heaviest first, each to the batch with the least work so far.
+/// A batch holds group indices; empty batches are left out.
+pub fn deal(weights: &[u32], n: usize) -> Vec<Vec<u32>> {
+    let n = n.min(weights.len()).max(1);
+    let mut by_weight: Vec<u32> = (0..weights.len() as u32).collect();
+    by_weight.sort_by(|a, b| weights[*b as usize].cmp(&weights[*a as usize]).then(a.cmp(b)));
+    let mut load = alloc::vec![0u64; n];
+    let mut batches: Vec<Vec<u32>> = alloc::vec![Vec::new(); n];
+    for g in by_weight {
+        let (k, _) = load.iter().enumerate().min_by_key(|(k, l)| (**l, *k)).unwrap();
+        load[k] += weights[g as usize] as u64;
+        batches[k].push(g);
+    }
+    batches.retain(|b| !b.is_empty());
+    batches
 }
 
 impl Default for ConstraintGraph {
